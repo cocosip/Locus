@@ -1029,15 +1029,29 @@ namespace Locus.Storage
             if (string.IsNullOrWhiteSpace(tenantId))
                 throw new ArgumentException("TenantId cannot be empty", nameof(tenantId));
 
-            var metadataEntries = (await _projectionStore.GetProjectedFilesAsync(tenantId, ct).ConfigureAwait(false))
-                .Where(ActiveQuotaMetadata.CountsTowardActiveQuota)
-                .ToArray();
-            var expectedTenantCount = metadataEntries.Length;
-            var expectedDirectoryCounts = metadataEntries
-                .GroupBy(
-                    metadata => DirectoryPathNormalizer.Normalize(metadata.DirectoryPath),
-                    StringComparer.Ordinal)
-                .ToDictionary(group => group.Key, group => group.Count(), StringComparer.Ordinal);
+            // Streamed and accumulated in one pass. This previously materialized every row of the
+            // tenant (plus a LINQ GroupBy allocation) just to obtain two counts. Note that this is a
+            // multi-page read rather than a single atomic snapshot; the counts are used to repair
+            // quota drift, which is already best-effort against concurrent adds and deletes.
+            var expectedTenantCount = 0;
+            var expectedDirectoryCounts = new Dictionary<string, int>(StringComparer.Ordinal);
+
+            await foreach (var page in ProjectionPageScan
+                .EnumerateAsync(_projectionStore, tenantId, ProjectionPageScan.DefaultPageSize, ct)
+                .ConfigureAwait(false))
+            {
+                foreach (var metadata in page)
+                {
+                    if (!ActiveQuotaMetadata.CountsTowardActiveQuota(metadata))
+                        continue;
+
+                    expectedTenantCount++;
+
+                    var directoryPath = DirectoryPathNormalizer.Normalize(metadata.DirectoryPath);
+                    expectedDirectoryCounts.TryGetValue(directoryPath, out var existingCount);
+                    expectedDirectoryCounts[directoryPath] = existingCount + 1;
+                }
+            }
 
             var existingDirectoryQuotas = (await _quotaMaintenanceStore.GetQuotaRowsAsync(tenantId, ct))
                 .Where(quota => !string.IsNullOrWhiteSpace(quota.DirectoryPath)
@@ -2791,14 +2805,20 @@ namespace Locus.Storage
 
         private async Task<HashSet<string>> BuildKnownPhysicalPathSetAsync(string tenantId, CancellationToken ct)
         {
-            var metadataEntries = await _projectionStore.GetProjectedFilesAsync(tenantId, ct).ConfigureAwait(false);
+            // Streamed rather than loaded whole: a large tenant can hold millions of rows, and this
+            // set is rebuilt on every orphan-recovery pass. Paging keeps the peak at one page.
             var knownPaths = new HashSet<string>(_pathComparer);
 
-            foreach (var metadata in metadataEntries)
+            await foreach (var page in ProjectionPageScan
+                .EnumerateAsync(_projectionStore, tenantId, ProjectionPageScan.DefaultPageSize, ct)
+                .ConfigureAwait(false))
             {
-                var normalizedPath = NormalizePath(metadata.PhysicalPath);
-                if (normalizedPath != null)
-                    knownPaths.Add(normalizedPath);
+                foreach (var metadata in page)
+                {
+                    var normalizedPath = NormalizePath(metadata.PhysicalPath);
+                    if (normalizedPath != null)
+                        knownPaths.Add(normalizedPath);
+                }
             }
 
             return knownPaths;

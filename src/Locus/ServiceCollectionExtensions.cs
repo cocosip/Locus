@@ -306,7 +306,8 @@ namespace Locus
                     options.StoragePool.BackgroundTimedOutReclaimBatchSize,
                     options.StoragePool.TimedOutReclaimCooldown,
                     options.StoragePool.EnableBackgroundTimedOutReclaim,
-                    projectionMaintenanceService);
+                    projectionMaintenanceService,
+                    options.CleanupOptions.MaxOrphanMetadataScanPerRun);
             });
 
             // Register StoragePool as its concrete type so StorageVolumeInitializationService
@@ -487,9 +488,16 @@ namespace Locus
             {
                 services.AddHostedService(sp => new BackgroundCleanupService(
                     sp.GetRequiredService<IStorageCleanupService>(),
-                    sp.GetRequiredService<IFileScheduler>(),
                     options.CleanupOptions,
                     sp.GetRequiredService<ILogger<BackgroundCleanupService>>(),
+                    sp.GetRequiredService<LocusStartupCoordinator>()));
+
+                // Orphaned-metadata reconciliation is a full-tenant walk, so it runs on its own
+                // schedule instead of inside the deletion loop it used to block.
+                services.AddHostedService(sp => new OrphanedMetadataCleanupService(
+                    sp.GetRequiredService<IFileScheduler>(),
+                    options.CleanupOptions,
+                    sp.GetRequiredService<ILogger<OrphanedMetadataCleanupService>>(),
                     sp.GetRequiredService<LocusStartupCoordinator>()));
             }
 

@@ -46,6 +46,12 @@ namespace Locus.Storage
         private readonly ConcurrentDictionary<string, long> _nextBackgroundTimedOutReclaimTicks;
         private readonly ConcurrentDictionary<string, byte> _scheduledBackgroundTimedOutReclaims;
         private readonly bool _allowLegacyNonJournalMode;
+        private readonly int _maxOrphanMetadataScanPerRun;
+        // Resume position of the budgeted orphaned-metadata scan, per tenant. A completed tenant is
+        // removed so its next pass starts from the beginning again.
+        private readonly ConcurrentDictionary<string, OrphanScanCursor> _orphanScanCursors =
+            new ConcurrentDictionary<string, OrphanScanCursor>(StringComparer.Ordinal);
+        private int _orphanScanTenantRotation;
 
         /// <summary>
         /// Default batch size used when reclaiming timed-out Processing files after an empty lease attempt.
@@ -61,6 +67,12 @@ namespace Locus.Storage
         /// Default cooldown between background timed-out reclaim attempts for the same tenant.
         /// </summary>
         public static readonly TimeSpan DefaultTimedOutReclaimCooldown = TimeSpan.FromSeconds(30);
+
+        /// <summary>
+        /// Default maximum number of metadata records the orphaned-metadata scan inspects per run.
+        /// Zero means unlimited, which preserves the pre-2.2.1 unbounded behaviour.
+        /// </summary>
+        public const int DefaultMaxOrphanMetadataScanPerRun = 200_000;
 
         /// <summary>
         /// Initializes a new instance of the <see cref="FileScheduler"/> class.
@@ -81,7 +93,8 @@ namespace Locus.Storage
             int backgroundTimedOutReclaimBatchSize = DefaultBackgroundTimedOutReclaimBatchSize,
             TimeSpan? timedOutReclaimCooldown = null,
             bool enableBackgroundTimedOutReclaim = true,
-            IQueueProjectionMaintenanceService? projectionMaintenanceService = null)
+            IQueueProjectionMaintenanceService? projectionMaintenanceService = null,
+            int maxOrphanMetadataScanPerRun = DefaultMaxOrphanMetadataScanPerRun)
         {
             _projectionStore = projectionStore ?? throw new ArgumentNullException(nameof(projectionStore));
             _fileSystem = fileSystem ?? throw new ArgumentNullException(nameof(fileSystem));
@@ -104,6 +117,7 @@ namespace Locus.Storage
             _enableBackgroundTimedOutReclaim = enableBackgroundTimedOutReclaim;
             _nextBackgroundTimedOutReclaimTicks = new ConcurrentDictionary<string, long>(StringComparer.Ordinal);
             _scheduledBackgroundTimedOutReclaims = new ConcurrentDictionary<string, byte>(StringComparer.Ordinal);
+            _maxOrphanMetadataScanPerRun = Math.Max(0, maxOrphanMetadataScanPerRun);
             ValidateLegacyNonJournalMode();
             ValidateTimedOutReclaimOptions();
         }
@@ -128,7 +142,8 @@ namespace Locus.Storage
             int backgroundTimedOutReclaimBatchSize = DefaultBackgroundTimedOutReclaimBatchSize,
             TimeSpan? timedOutReclaimCooldown = null,
             bool enableBackgroundTimedOutReclaim = true,
-            IQueueProjectionMaintenanceService? projectionMaintenanceService = null)
+            IQueueProjectionMaintenanceService? projectionMaintenanceService = null,
+            int maxOrphanMetadataScanPerRun = DefaultMaxOrphanMetadataScanPerRun)
             : this(
                 projectionStore ?? new MetadataRepositoryQueueProjectionStore(repository ?? throw new ArgumentNullException(nameof(repository))),
                 fileSystem,
@@ -145,7 +160,8 @@ namespace Locus.Storage
                 backgroundTimedOutReclaimBatchSize,
                 timedOutReclaimCooldown,
                 enableBackgroundTimedOutReclaim,
-                projectionMaintenanceService)
+                projectionMaintenanceService,
+                maxOrphanMetadataScanPerRun)
         {
         }
 
@@ -764,30 +780,78 @@ namespace Locus.Storage
         {
             const int pageSize = 500;
             var removedCount = 0;
+            var scannedCount = 0;
+            var budgetReached = false;
+            var useKeysetPaging = _projectionStore is IQueueProjectionKeysetStore;
             var tenantIds = await _projectionStore.GetProjectedTenantIdsAsync(ct).ConfigureAwait(false);
+            if (tenantIds.Count == 0)
+                return 0;
 
             // Process one tenant at a time to avoid allocating a single list of all files
             // across every tenant (O(total_files) memory spike -> O(max_tenant_files) peak).
             // Use all projected tenant IDs, not only hot in-memory tenants, so cold SQLite-only
             // tenants also have stale metadata reconciled before they are leased again.
-            foreach (var tenantId in tenantIds)
+            //
+            // The scan is budgeted (MaxOrphanMetadataScanPerRun), so a run can stop part-way. Each
+            // tenant therefore keeps its own resume cursor and the tenant order rotates between runs;
+            // without both, a run that always starts at the first tenant would re-read the same head
+            // of the table forever and the tail would never be reconciled.
+            // Rotation is folded modulo the tenant count up front so the (rotation + offset) sum below
+            // cannot overflow, and the uint cast keeps a wrapped counter from turning negative.
+            var rotation = (int)((uint)Interlocked.Increment(ref _orphanScanTenantRotation) % (uint)tenantIds.Count);
+            for (var tenantOffset = 0; tenantOffset < tenantIds.Count; tenantOffset++)
             {
                 ct.ThrowIfCancellationRequested();
 
-                var skip = 0;
+                if (_maxOrphanMetadataScanPerRun > 0 && scannedCount >= _maxOrphanMetadataScanPerRun)
+                {
+                    budgetReached = true;
+                    break;
+                }
+
+                var tenantIndex = (rotation + tenantOffset) % tenantIds.Count;
+                var tenantId = tenantIds[tenantIndex];
+                var resume = _orphanScanCursors.TryGetValue(tenantId, out var saved) ? saved : null;
+                var skip = resume?.Skip ?? 0;
+                var afterCreatedAt = resume?.CreatedAt;
+                var afterFileKey = resume?.FileKey;
                 var physicalPathExistsCache = new Dictionary<string, bool>(PhysicalPathComparer);
                 var pendingAcceptedProjectionsReplayed = false;
+                var tenantExhausted = false;
 
                 while (true)
                 {
-                    var page = await _projectionStore.GetProjectedFilesAsync(tenantId, skip, pageSize, ct).ConfigureAwait(false);
-                    if (page.Count == 0)
+                    if (_maxOrphanMetadataScanPerRun > 0 && scannedCount >= _maxOrphanMetadataScanPerRun)
+                    {
+                        budgetReached = true;
                         break;
+                    }
+
+                    var (page, nextCreatedAt, nextFileKey) = await GetOrphanScanPageAsync(
+                        tenantId,
+                        skip,
+                        afterCreatedAt,
+                        afterFileKey,
+                        pageSize,
+                        ct).ConfigureAwait(false);
+                    if (page.Count == 0)
+                    {
+                        // Whole tenant reconciled: the next run starts it from the beginning again.
+                        tenantExhausted = true;
+                        break;
+                    }
 
                     var removedFromPage = 0;
 
                     foreach (var candidateMetadata in page)
                     {
+                        if (_maxOrphanMetadataScanPerRun > 0 && scannedCount >= _maxOrphanMetadataScanPerRun)
+                        {
+                            budgetReached = true;
+                            break;
+                        }
+
+                        scannedCount++;
                         var metadata = candidateMetadata;
 
                         if (string.IsNullOrWhiteSpace(metadata.PhysicalPath))
@@ -910,19 +974,58 @@ namespace Locus.Storage
                         }
                     }
 
-                    if (removedFromPage == 0)
+                    if (budgetReached)
+                        break;
+
+                    // Advance only after the whole page was processed. If the budget cut this page
+                    // short, the cursor stays at the page start so the same page is re-read next run
+                    // (re-reading is harmless: rows already removed simply are not there any more).
+                    if (useKeysetPaging)
+                    {
+                        afterCreatedAt = nextCreatedAt;
+                        afterFileKey = nextFileKey;
+                    }
+                    else if (removedFromPage == 0)
+                    {
+                        // Offset paging must not advance past rows it deleted: removals shift the
+                        // remaining rows down into positions this page already covered.
                         skip += page.Count;
+                    }
 
                     if (page.Count < pageSize)
+                    {
+                        // Partial page means the tenant is exhausted; start it over next run.
+                        tenantExhausted = true;
                         break;
+                    }
 
                     ct.ThrowIfCancellationRequested();
                 }
+
+                if (budgetReached)
+                {
+                    if (tenantExhausted)
+                        _orphanScanCursors.TryRemove(tenantId, out _);
+                    else
+                        _orphanScanCursors[tenantId] = new OrphanScanCursor(afterCreatedAt, afterFileKey, skip);
+
+                    break;
+                }
+
+                if (tenantExhausted)
+                    _orphanScanCursors.TryRemove(tenantId, out _);
             }
 
             if (removedCount > 0)
             {
                 _logger.LogInformation("Cleaned up {Count} orphaned metadata records", removedCount);
+            }
+
+            if (budgetReached)
+            {
+                _logger.LogInformation(
+                    "Orphaned metadata scan stopped after reaching MaxOrphanMetadataScanPerRun={Budget}; remaining records will be scanned on the next cleanup cycle",
+                    _maxOrphanMetadataScanPerRun);
             }
 
             return removedCount;
@@ -934,6 +1037,67 @@ namespace Locus.Storage
                 return true;
 
             return metadata.Status == FileProcessingStatus.DeleteSucceeded;
+        }
+
+        /// <summary>
+        /// Saved resume position of the budgeted orphaned-metadata scan for one tenant.
+        /// </summary>
+        /// <remarks>
+        /// Both cursor shapes are kept because a custom <see cref="IQueueProjectionStore"/> that does
+        /// not implement keyset paging must still be able to resume mid-tenant.
+        /// </remarks>
+        private sealed class OrphanScanCursor
+        {
+            public OrphanScanCursor(string? createdAt, string? fileKey, int skip)
+            {
+                CreatedAt = createdAt;
+                FileKey = fileKey;
+                Skip = skip;
+            }
+
+            /// <summary>Gets the raw <c>created_at</c> to resume after, for keyset paging.</summary>
+            public string? CreatedAt { get; }
+
+            /// <summary>Gets the raw <c>file_key</c> to resume after, for keyset paging.</summary>
+            public string? FileKey { get; }
+
+            /// <summary>Gets the offset to resume at, for offset paging.</summary>
+            public int Skip { get; }
+        }
+
+        /// <summary>
+        /// Reads one page of the tenant's metadata in <c>created_at, file_key</c> order, preferring
+        /// keyset pagination and falling back to offset paging for custom projection stores.
+        /// </summary>
+        /// <returns>
+        /// The page, plus the cursor for the next call. The cursor is only meaningful for keyset
+        /// paging and is <c>null</c> on the offset fallback.
+        /// </returns>
+        private async Task<(IReadOnlyList<FileMetadata> Page, string? NextCreatedAt, string? NextFileKey)> GetOrphanScanPageAsync(
+            string tenantId,
+            int skip,
+            string? afterCreatedAt,
+            string? afterFileKey,
+            int pageSize,
+            CancellationToken ct)
+        {
+            if (_projectionStore is IQueueProjectionKeysetStore keysetStore)
+            {
+                var keysetPage = await keysetStore.GetProjectedFilesAfterKeyAsync(
+                    tenantId,
+                    afterCreatedAt,
+                    afterFileKey,
+                    pageSize,
+                    ct).ConfigureAwait(false);
+
+                return (keysetPage.Files, keysetPage.NextCreatedAt, keysetPage.NextFileKey);
+            }
+
+            var page = await _projectionStore
+                .GetProjectedFilesAsync(tenantId, skip, pageSize, ct)
+                .ConfigureAwait(false);
+
+            return (page, null, null);
         }
 
         private async Task<(bool TenantReservationConsumed, bool DirectoryReservationConsumed)> ApplyOrphanedMetadataDeleteQuotaAsync(

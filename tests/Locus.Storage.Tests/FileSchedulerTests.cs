@@ -2005,6 +2005,16 @@ namespace Locus.Storage.Tests
         }
 
         [Fact]
+        public async Task CleanupOrphanedMetadataAsync_ReturnsZeroWhenNoTenantExists()
+        {
+            // A fresh install has no tenant databases yet. The budgeted scan must return cleanly
+            // instead of failing on the emptied tenant list.
+            var removedCount = await _scheduler.CleanupOrphanedMetadataAsync(CancellationToken.None);
+
+            Assert.Equal(0, removedCount);
+        }
+
+        [Fact]
         public async Task CleanupOrphanedMetadataAsync_ReturnsZeroWhenNoOrphans()
         {
             // Arrange
@@ -2244,6 +2254,181 @@ namespace Locus.Storage.Tests
             directoryQuotaManager.Verify(
                 m => m.DecrementFileCountAsync("tenant-001", "/done", It.IsAny<CancellationToken>()),
                 Times.Once);
+        }
+
+        [Fact]
+        public async Task CleanupOrphanedMetadataAsync_RemovesOnlyUpToScanBudgetPerRun()
+        {
+            const int totalFiles = 1200;
+            var createdAt = DateTime.UtcNow.AddHours(-1);
+
+            for (var i = 0; i < totalFiles; i++)
+            {
+                await _repository.AddOrUpdateAsync(new FileMetadata
+                {
+                    FileKey = $"budget-{i:D4}",
+                    TenantId = "tenant-001",
+                    PhysicalPath = Path.Combine(_metadataDir, $"budget-{i:D4}.dat"),
+                    CreatedAt = createdAt.AddTicks(i),
+                    Status = FileProcessingStatus.Completed,
+                    CompletedAt = createdAt.AddMinutes(1)
+                }, CancellationToken.None);
+            }
+
+            var scheduler = new FileScheduler(
+                _repository,
+                _fileSystem,
+                _logger.Object,
+                allowLegacyNonJournalMode: true,
+                maxOrphanMetadataScanPerRun: 500);
+
+            var removedCount = await scheduler.CleanupOrphanedMetadataAsync(CancellationToken.None);
+
+            // A bounded run must stop at the budget instead of walking the whole tenant: this scan
+            // shares the cleanup loop with physical deletion, and an unbounded walk starved it.
+            Assert.Equal(500, removedCount);
+            Assert.Equal(totalFiles - 500, (await _repository.GetByTenantAsync("tenant-001", CancellationToken.None)).Count());
+        }
+
+        [Fact]
+        public async Task CleanupOrphanedMetadataAsync_ResumesBudgetedScanAcrossRunsWithoutStarvingTail()
+        {
+            const int totalFiles = 1200;
+            var createdAt = DateTime.UtcNow.AddHours(-1);
+
+            for (var i = 0; i < totalFiles; i++)
+            {
+                await _repository.AddOrUpdateAsync(new FileMetadata
+                {
+                    FileKey = $"resume-{i:D4}",
+                    TenantId = "tenant-001",
+                    PhysicalPath = Path.Combine(_metadataDir, $"resume-{i:D4}.dat"),
+                    CreatedAt = createdAt.AddTicks(i),
+                    Status = FileProcessingStatus.Completed,
+                    CompletedAt = createdAt.AddMinutes(1)
+                }, CancellationToken.None);
+            }
+
+            var scheduler = new FileScheduler(
+                _repository,
+                _fileSystem,
+                _logger.Object,
+                allowLegacyNonJournalMode: true,
+                maxOrphanMetadataScanPerRun: 500);
+
+            // Each run must resume where the previous one stopped. Re-reading the head every time
+            // would leave the tail of the table permanently unscanned.
+            var first = await scheduler.CleanupOrphanedMetadataAsync(CancellationToken.None);
+            var second = await scheduler.CleanupOrphanedMetadataAsync(CancellationToken.None);
+            var third = await scheduler.CleanupOrphanedMetadataAsync(CancellationToken.None);
+
+            Assert.Equal(500, first);
+            Assert.Equal(500, second);
+            Assert.Equal(200, third);
+            Assert.Empty(await _repository.GetByTenantAsync("tenant-001", CancellationToken.None));
+        }
+
+        [Fact]
+        public async Task CleanupOrphanedMetadataAsync_ConvergesAcrossAllTenantsWhenBudgetIsSmallerThanOneTenant()
+        {
+            const int perTenant = 600;
+            var createdAt = DateTime.UtcNow.AddHours(-1);
+
+            foreach (var tenantId in new[] { "tenant-001", "tenant-002" })
+            {
+                for (var i = 0; i < perTenant; i++)
+                {
+                    await _repository.AddOrUpdateAsync(new FileMetadata
+                    {
+                        FileKey = $"rotate-{i:D4}",
+                        TenantId = tenantId,
+                        PhysicalPath = Path.Combine(_metadataDir, tenantId, $"rotate-{i:D4}.dat"),
+                        CreatedAt = createdAt.AddTicks(i),
+                        Status = FileProcessingStatus.Completed,
+                        CompletedAt = createdAt.AddMinutes(1)
+                    }, CancellationToken.None);
+                }
+            }
+
+            var scheduler = new FileScheduler(
+                _repository,
+                _fileSystem,
+                _logger.Object,
+                allowLegacyNonJournalMode: true,
+                maxOrphanMetadataScanPerRun: 500);
+
+            // A budget smaller than one tenant's row count must not let the first tenant in the list
+            // consume every run: the starting tenant rotates, and each tenant keeps its own cursor.
+            var removed = 0;
+            for (var run = 0; run < 4; run++)
+                removed += await scheduler.CleanupOrphanedMetadataAsync(CancellationToken.None);
+
+            Assert.Equal(perTenant * 2, removed);
+            Assert.Empty(await _repository.GetByTenantAsync("tenant-001", CancellationToken.None));
+            Assert.Empty(await _repository.GetByTenantAsync("tenant-002", CancellationToken.None));
+        }
+
+        [Fact]
+        public async Task CleanupOrphanedMetadataAsync_UnlimitedBudgetStillRemovesEveryRow()
+        {
+            const int totalFiles = 501;
+            var createdAt = DateTime.UtcNow.AddHours(-1);
+
+            for (var i = 0; i < totalFiles; i++)
+            {
+                await _repository.AddOrUpdateAsync(new FileMetadata
+                {
+                    FileKey = $"unlimited-{i:D4}",
+                    TenantId = "tenant-001",
+                    PhysicalPath = Path.Combine(_metadataDir, $"unlimited-{i:D4}.dat"),
+                    CreatedAt = createdAt.AddTicks(i),
+                    Status = FileProcessingStatus.Completed,
+                    CompletedAt = createdAt.AddMinutes(1)
+                }, CancellationToken.None);
+            }
+
+            // Zero means unlimited — the documented opt-out that restores pre-change behaviour.
+            var scheduler = new FileScheduler(
+                _repository,
+                _fileSystem,
+                _logger.Object,
+                allowLegacyNonJournalMode: true,
+                maxOrphanMetadataScanPerRun: 0);
+
+            var removedCount = await scheduler.CleanupOrphanedMetadataAsync(CancellationToken.None);
+
+            Assert.Equal(totalFiles, removedCount);
+            Assert.Empty(await _repository.GetByTenantAsync("tenant-001", CancellationToken.None));
+        }
+
+        [Fact]
+        public async Task CleanupOrphanedMetadataAsync_SkipsRowsDeletedConcurrentlyInsteadOfSkippingScan()
+        {
+            // Keyset paging must not lose rows when a row earlier in the ordering disappears mid-scan,
+            // which is what offset paging does (all later rows shift down one position).
+            const int totalFiles = 600;
+            var createdAt = DateTime.UtcNow.AddHours(-1);
+
+            for (var i = 0; i < totalFiles; i++)
+            {
+                await _repository.AddOrUpdateAsync(new FileMetadata
+                {
+                    FileKey = $"shift-{i:D4}",
+                    TenantId = "tenant-001",
+                    PhysicalPath = Path.Combine(_metadataDir, $"shift-{i:D4}.dat"),
+                    CreatedAt = createdAt.AddTicks(i),
+                    Status = FileProcessingStatus.Completed,
+                    CompletedAt = createdAt.AddMinutes(1)
+                }, CancellationToken.None);
+            }
+
+            // Drop a row from the very front of the ordering before the scan runs.
+            await _repository.RemoveAsync("tenant-001", "shift-0000", CancellationToken.None);
+
+            var removedCount = await _scheduler.CleanupOrphanedMetadataAsync(CancellationToken.None);
+
+            Assert.Equal(totalFiles - 1, removedCount);
+            Assert.Empty(await _repository.GetByTenantAsync("tenant-001", CancellationToken.None));
         }
     }
 }

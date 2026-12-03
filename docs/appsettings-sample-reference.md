@@ -649,6 +649,19 @@
       // Completed / DeleteRequested / PermanentlyFailed 等冷状态清理会按该大小分页读取。
       "CleanupBatchSizePerTenant": 5000,
 
+      // 单轮"元数据孤儿清理"最多扫描多少条记录（跨所有租户）。
+      // 该扫描会遍历租户元数据表，确认物理文件是否还存在。
+      // 它独立运行（见 OrphanMetadataCleanupInterval），不再阻塞完成文件的物理删除。
+      // 每条记录的成本是"一次索引页读取 + 一次物理存在性检查"，因此该值主要限制单轮时长。
+      // 有了 (tenant_id, created_at, file_key) 覆盖索引后，200000 条约需几秒。
+      // 达到上限后本轮结束，下一轮从上次位置继续；设为 0 表示不限（恢复旧行为）。
+      "MaxOrphanMetadataScanPerRun": 200000,
+
+      // 元数据孤儿清理的运行周期。
+      // 该扫描按租户全表遍历，因此单独调度；周期过长会让"文件已删、元数据残留"累积更久。
+      // 按默认 200000 条/轮 + 15 分钟周期，数百万行的租户可在数小时内完成一轮全扫描。
+      "OrphanMetadataCleanupInterval": "00:15:00",
+
       // 单轮孤儿文件扫描上限。小于等于 0 表示不限制。
       "MaxOrphanFilesPerRun": 20000,
 

@@ -494,12 +494,47 @@ SQLite 的作用依然很大，但它不再是系统中唯一不可替代的真�
 
 ### 步骤
 
-1. `BackgroundCleanupService` 调用 scheduler 的 orphaned metadata cleanup
+1. `OrphanedMetadataCleanupService` 按 `OrphanMetadataCleanupInterval` 调用 scheduler 的 orphaned metadata cleanup
 2. 系统确认物理文件确实不存在
 3. 移除 metadata 投影
 4. 扣减对应的 tenant / directory quota
 
 这条路径用于补齐“物理文件已经消失，但投影还没清掉”的异常状态。
+
+### 为什么单独调度
+
+该扫描需要遍历租户的整张元数据表，在大租户上单轮可能耗时数十分钟以上。它原先位于 `BackgroundCleanupService` 的主循环内、排在完成文件物理删除之后，因此会长时间阻塞删除步骤，表现为“日志停在 orphaned metadata 扫描、卷持续增长”。
+
+现在它作为独立后台服务运行，并带有两个约束：
+
+- `MaxOrphanMetadataScanPerRun`：单轮扫描条数上限（默认 200000，`0` 表示不限）。达到上限即结束本轮，下一轮从保存的游标继续，不会重复扫描表头。
+- 扫描顺序使用 keyset（按 `created_at, file_key` 续读）而非 `OFFSET`：每页成本恒定，且并发删除不会让后续记录被跳过。
+
+支撑该查询的索引 `idx_files_tenant_created_at_file_key` 会在打开数据库时通过 `CREATE INDEX IF NOT EXISTS` 自动补建，升级不需要删除或重建已有数据库。
+
+### metadata.db 的 schema 兼容矩阵
+
+`MetadataRepository` 没有 schema 版本号，也没有迁移脚本；它在**每次打开租户数据库时**按固定顺序执行幂等 DDL：
+
+1. `FilesTableDdl`：`CREATE TABLE IF NOT EXISTS files (...)`，建表或保持原表不动
+2. `EnsureColumnExists`：补齐后续版本新增的 `completed_at`、`delete_succeeded_at`、`dead_lettered_at`
+3. `FilesIndexDdl`：`CREATE INDEX IF NOT EXISTS ...`，补齐缺失索引
+
+第 2 步必须排在第 3 步之前：索引里包含这些后加的列，顺序颠倒会在旧库上报 `no such column: completed_at`，导致连接初始化失败。
+
+| 部署/升级场景 | 行为 |
+| --- | --- |
+| 全新部署（无 `metadata.db`） | 第 1 步建表，第 3 步建全部索引，一次完成 |
+| 从上一版本升级（表结构已完整，缺新索引） | 第 1、2 步无操作，第 3 步只补新索引 |
+| 从较早版本升级（缺后加列） | 第 2 步补列，第 3 步补索引，行数据不动 |
+| 回滚到旧版本 | 多出的索引不参与旧版本的任何查询，无副作用 |
+
+补充说明：
+
+- 新索引只引用 `file_key`、`tenant_id`、`created_at`，这三列自最初建表就存在，因此任何历史版本的库都能成功建立该索引。
+- 建索引是事务性的，进程在构建中途退出会回滚，下次打开重试；`SQLITE_BUSY/LOCKED/IOERR` 走既有的有限次退避重试，不会被判定为损坏，也不会触发备份重建。
+- 大库首次打开会在持有租户数据库锁的情况下补建索引，补列本身是瞬时操作（实测 50 万行 0.01 秒）。补建耗时取决于缺多少个索引：只补本次新增的一个，193 万行实测约 6 秒；从较早版本升级需要补齐多个索引时，50 万行实测 2.77 秒，193 万行约 10 秒。需要预留与索引大小相当的磁盘空间。
+- 只读挂载的 `metadata.db` 无法补建索引，会抛出只读异常（`SQLITE_READONLY (8)`）。这与既有行为一致：同一路径下补列同样无法在只读库上完成。升级前需要让元数据目录可写一次。
 
 ## 十一、SQLite 损坏时如何恢复
 
@@ -626,9 +661,13 @@ O --> P["按需执行手动 quota reconciliation"]
 - 清理已完成文件
 - 回收处理超时文件
 - 清理永久失败文件
-- 清理失效 metadata
 - 删除损坏数据库遗留备份文件
 - 优化 SQLite 文件空间
+
+### `OrphanedMetadataCleanupService`
+
+- 清理失效 metadata（物理文件已不存在的投影）
+- 独立调度，避免长时间扫描阻塞完成文件的物理删除
 
 ### `OrphanFileRecoveryService`
 

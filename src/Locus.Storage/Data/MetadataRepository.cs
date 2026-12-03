@@ -558,7 +558,12 @@ namespace Locus.Storage.Data
             }
         }
 
-        private const string FilesDdl = @"
+        /// <summary>
+        /// Table creation only. Split from <see cref="FilesIndexDdl"/> so columns added by later
+        /// releases can be back-filled in between: an index over such a column would otherwise fail
+        /// with "no such column" when opening a database created by an older release.
+        /// </summary>
+        private const string FilesTableDdl = @"
 CREATE TABLE IF NOT EXISTS files (
     file_key TEXT PRIMARY KEY NOT NULL,
     tenant_id TEXT NOT NULL,
@@ -579,7 +584,13 @@ CREATE TABLE IF NOT EXISTS files (
     original_file_name TEXT,
     file_extension TEXT,
     metadata_json TEXT
-);
+);";
+
+        /// <summary>
+        /// All indexes over <c>files</c>. Must run after <see cref="FilesTableDdl"/> and after the
+        /// column back-fill in <see cref="OpenAndInitializeConnection"/>.
+        /// </summary>
+        private const string FilesIndexDdl = @"
 CREATE INDEX IF NOT EXISTS idx_files_status ON files(status);
 CREATE INDEX IF NOT EXISTS idx_files_created_at ON files(created_at);
 CREATE INDEX IF NOT EXISTS idx_files_available_at ON files(available_for_processing_at);
@@ -587,7 +598,8 @@ CREATE INDEX IF NOT EXISTS idx_files_completed_at ON files(completed_at);
 CREATE INDEX IF NOT EXISTS idx_files_tenant_status_completed_at ON files(tenant_id, status, completed_at, file_key);
 CREATE INDEX IF NOT EXISTS idx_files_tenant_status_last_failed_at ON files(tenant_id, status, last_failed_at, file_key);
 CREATE INDEX IF NOT EXISTS idx_files_tenant_status_created_at ON files(tenant_id, status, created_at, file_key);
-CREATE INDEX IF NOT EXISTS idx_files_tenant_physical_path ON files(tenant_id, physical_path);";
+CREATE INDEX IF NOT EXISTS idx_files_tenant_physical_path ON files(tenant_id, physical_path);
+CREATE INDEX IF NOT EXISTS idx_files_tenant_created_at_file_key ON files(tenant_id, created_at, file_key);";
 
         /// <summary>
         /// Gets or creates a SQLite connection for a tenant.
@@ -779,16 +791,25 @@ CREATE INDEX IF NOT EXISTS idx_files_tenant_physical_path ON files(tenant_id, ph
                     cmd.ExecuteNonQuery();
                 }
 
-                // Create schema (idempotent)
+                // Create the table (idempotent), then back-fill columns that later releases added,
+                // and only then create the indexes. The order matters: a database written by an older
+                // release has the table but not these columns, so creating an index over one of them
+                // first would fail the whole connection open with "no such column".
                 using (var cmd = conn.CreateCommand())
                 {
-                    cmd.CommandText = FilesDdl;
+                    cmd.CommandText = FilesTableDdl;
                     cmd.ExecuteNonQuery();
                 }
 
                 EnsureColumnExists(conn, "files", "completed_at", "TEXT");
                 EnsureColumnExists(conn, "files", "delete_succeeded_at", "TEXT");
                 EnsureColumnExists(conn, "files", "dead_lettered_at", "TEXT");
+
+                using (var cmd = conn.CreateCommand())
+                {
+                    cmd.CommandText = FilesIndexDdl;
+                    cmd.ExecuteNonQuery();
+                }
 
                 return conn;
             }
@@ -2669,6 +2690,85 @@ WHERE tenant_id = @tenant_id
                 }
 
                 return Task.FromResult<IReadOnlyList<FileMetadata>>(results);
+            }
+        }
+
+        /// <summary>
+        /// Returns a page of a tenant's metadata ordered by <c>created_at, file_key</c>, starting
+        /// strictly after the supplied position (keyset / seek pagination).
+        /// </summary>
+        /// <remarks>
+        /// Unlike <see cref="GetByTenantAsync(string, int, int, CancellationToken)"/>, the cost of a
+        /// page does not grow with how deep the scan already is, and rows deleted concurrently do not
+        /// shift the scan into skipping records. The <c>(tenant_id, created_at, file_key)</c> index
+        /// makes the row-value comparison a pure index seek.
+        /// </remarks>
+        internal Task<ProjectedFilesPage> GetPageAfterKeyAsync(
+            string tenantId,
+            string? afterCreatedAt,
+            string? afterFileKey,
+            int take,
+            CancellationToken ct = default)
+        {
+            if (string.IsNullOrWhiteSpace(tenantId))
+                throw new ArgumentException("TenantId cannot be empty", nameof(tenantId));
+            if (take <= 0)
+                throw new ArgumentOutOfRangeException(nameof(take));
+            // The cursor is "present" when a file key is supplied. created_at itself may legitimately
+            // be an empty string in databases written by older tooling, so emptiness of that column
+            // must not be used as the "no cursor" signal — doing so would pin the scan to page one.
+            if ((afterCreatedAt == null) != (afterFileKey == null))
+            {
+                throw new ArgumentException(
+                    "afterCreatedAt and afterFileKey must either both be supplied or both be omitted.",
+                    nameof(afterFileKey));
+            }
+
+            ct.ThrowIfCancellationRequested();
+
+            // Keep the paged read consistent with GetByTenantAsync: flush queued write-behind
+            // rows for this tenant before building the page from SQLite.
+            if (_enableBackgroundPersistence)
+                DrainPersistenceQueueForTenant(tenantId);
+
+            var isFirstPage = afterFileKey == null;
+            var sql = isFirstPage
+                ? @"SELECT * FROM files
+                    WHERE tenant_id = @tenantId
+                    ORDER BY created_at ASC, file_key ASC
+                    LIMIT @limit;"
+                : @"SELECT * FROM files
+                    WHERE tenant_id = @tenantId
+                      AND (created_at, file_key) > (@afterCreatedAt, @afterFileKey)
+                    ORDER BY created_at ASC, file_key ASC
+                    LIMIT @limit;";
+
+            lock (GetDatabaseLock(tenantId))
+            {
+                var conn = GetDatabase(tenantId);
+                var rows = conn.Query<FileMetadataRow>(
+                    sql,
+                    new { tenantId, limit = take, afterCreatedAt, afterFileKey },
+                    buffered: true).ToList();
+
+                if (rows.Count == 0)
+                    return Task.FromResult(ProjectedFilesPage.Empty);
+
+                var cache = _activeFiles.TryGetValue(tenantId, out var hotCache) ? hotCache : null;
+                var results = new List<FileMetadata>(rows.Count);
+                foreach (var row in rows)
+                {
+                    var metadata = row.ToFileMetadata();
+                    if (cache != null && cache.TryGetValue(metadata.FileKey, out var hotMetadata))
+                        metadata = hotMetadata.Clone();
+                    else
+                        metadata = metadata.Clone();
+
+                    results.Add(metadata);
+                }
+
+                var last = rows[rows.Count - 1];
+                return Task.FromResult(new ProjectedFilesPage(results, last.created_at, last.file_key));
             }
         }
 

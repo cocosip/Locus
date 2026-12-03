@@ -1203,12 +1203,18 @@ namespace Locus.Storage
                 if (_initializedImportOperationTenants.ContainsKey(tenantId))
                     return operationIndex;
 
-                var metadata = await _projectionStore.GetProjectedFilesAsync(tenantId, ct).ConfigureAwait(false);
-                foreach (var item in metadata.OrderBy(item => item.CreatedAt))
+                // Streamed in created_at order so the oldest file wins the TryAdd below, without
+                // materializing the tenant twice (the previous OrderBy sorted a full copy of it).
+                await foreach (var page in ProjectionPageScan
+                    .EnumerateAsync(_projectionStore, tenantId, ProjectionPageScan.DefaultPageSize, ct)
+                    .ConfigureAwait(false))
                 {
-                    var operationId = ImportOperationMetadata.GetOperationId(item);
-                    if (operationId != null)
-                        operationIndex.TryAdd(operationId, item.FileKey);
+                    foreach (var item in page)
+                    {
+                        var operationId = ImportOperationMetadata.GetOperationId(item);
+                        if (operationId != null)
+                            operationIndex.TryAdd(operationId, item.FileKey);
+                    }
                 }
 
                 _initializedImportOperationTenants.TryAdd(tenantId, 0);

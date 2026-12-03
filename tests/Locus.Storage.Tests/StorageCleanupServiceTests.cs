@@ -992,7 +992,7 @@ namespace Locus.Storage.Tests
                 ProcessingStartTime = DateTime.UtcNow, RetryCount = 3
             };
             var projection = new Mock<IQueueProjectionStore>(MockBehavior.Strict);
-            projection.Setup(s => s.GetProjectedFilesAsync("tenant-001", It.IsAny<CancellationToken>()))
+            projection.Setup(s => s.GetProjectedFilesAsync("tenant-001", It.IsAny<int>(), It.IsAny<int>(), It.IsAny<CancellationToken>()))
                 .Returns(async () =>
                 {
                     await _metadataRepository.AddOrUpdateAsync(current);
@@ -1031,7 +1031,7 @@ namespace Locus.Storage.Tests
             var path = Path.Combine(tenantPath, "race.dat");
             File.WriteAllText(path, "content");
             var projection = new Mock<IQueueProjectionStore>(MockBehavior.Strict);
-            projection.Setup(s => s.GetProjectedFilesAsync("tenant-001", It.IsAny<CancellationToken>()))
+            projection.Setup(s => s.GetProjectedFilesAsync("tenant-001", It.IsAny<int>(), It.IsAny<int>(), It.IsAny<CancellationToken>()))
                 .ReturnsAsync(Array.Empty<FileMetadata>());
             projection.Setup(s => s.GetProjectedFileAsync("tenant-001", "race", It.IsAny<CancellationToken>()))
                 .ReturnsAsync((FileMetadata?)null);
@@ -1074,7 +1074,7 @@ namespace Locus.Storage.Tests
             var path = Path.Combine(tenantPath, "unsupported.dat");
             File.WriteAllText(path, "content");
             var projection = new Mock<IQueueProjectionStore>(MockBehavior.Strict);
-            projection.Setup(s => s.GetProjectedFilesAsync("tenant-001", It.IsAny<CancellationToken>()))
+            projection.Setup(s => s.GetProjectedFilesAsync("tenant-001", It.IsAny<int>(), It.IsAny<int>(), It.IsAny<CancellationToken>()))
                 .ReturnsAsync(Array.Empty<FileMetadata>());
             projection.Setup(s => s.GetProjectedFileAsync("tenant-001", "unsupported", It.IsAny<CancellationToken>()))
                 .ReturnsAsync((FileMetadata?)null);
@@ -1553,7 +1553,7 @@ namespace Locus.Storage.Tests
             var physicalPath = Path.Combine(_volumePath, "tenant-001", "projection-owned.dat");
             var projectionStore = new Mock<IQueueProjectionStore>(MockBehavior.Strict);
             projectionStore
-                .Setup(store => store.GetProjectedFilesAsync("tenant-001", It.IsAny<CancellationToken>()))
+                .Setup(store => store.GetProjectedFilesAsync("tenant-001", It.IsAny<int>(), It.IsAny<int>(), It.IsAny<CancellationToken>()))
                 .ReturnsAsync(new[]
                 {
                     new FileMetadata
@@ -1586,7 +1586,7 @@ namespace Locus.Storage.Tests
 
             Assert.Equal(1, await _tenantQuotaManager.GetFileCountAsync("tenant-001", CancellationToken.None));
             Assert.Equal(1, (await _quotaRepository.GetOrCreateAsync("tenant-001", "/projection", CancellationToken.None)).CurrentCount);
-            projectionStore.Verify(store => store.GetProjectedFilesAsync("tenant-001", It.IsAny<CancellationToken>()), Times.Once);
+            projectionStore.Verify(store => store.GetProjectedFilesAsync("tenant-001", It.IsAny<int>(), It.IsAny<int>(), It.IsAny<CancellationToken>()), Times.Once);
             projectionStore.VerifyAll();
         }
 
@@ -1595,7 +1595,7 @@ namespace Locus.Storage.Tests
         {
             var projectionStore = new Mock<IQueueProjectionStore>(MockBehavior.Strict);
             projectionStore
-                .Setup(store => store.GetProjectedFilesAsync("tenant-001", It.IsAny<CancellationToken>()))
+                .Setup(store => store.GetProjectedFilesAsync("tenant-001", It.IsAny<int>(), It.IsAny<int>(), It.IsAny<CancellationToken>()))
                 .ReturnsAsync(new[]
                 {
                     new FileMetadata
@@ -1736,7 +1736,7 @@ namespace Locus.Storage.Tests
             FileMetadata? capturedMetadata = null;
 
             projectionStore
-                .Setup(store => store.GetProjectedFilesAsync("tenant-001", It.IsAny<CancellationToken>()))
+                .Setup(store => store.GetProjectedFilesAsync("tenant-001", It.IsAny<int>(), It.IsAny<int>(), It.IsAny<CancellationToken>()))
                 .ReturnsAsync(Array.Empty<FileMetadata>());
             projectionStore
                 .Setup(store => store.GetProjectedFileAsync("tenant-001", "projection-store", It.IsAny<CancellationToken>()))
@@ -1776,7 +1776,7 @@ namespace Locus.Storage.Tests
             Assert.Equal(bool.TrueString, acceptedApplied);
 
             projectionStore.Verify(
-                store => store.GetProjectedFilesAsync("tenant-001", It.IsAny<CancellationToken>()),
+                store => store.GetProjectedFilesAsync("tenant-001", It.IsAny<int>(), It.IsAny<int>(), It.IsAny<CancellationToken>()),
                 Times.Once);
             projectionStore.As<IQueueProjectionRecoveryStore>().Verify(
                 store => store.TryAddRecoveredFileAsync(It.IsAny<FileMetadata>(), It.IsAny<CancellationToken>()),
@@ -1793,7 +1793,7 @@ namespace Locus.Storage.Tests
 
             var projectionStore = new Mock<IQueueProjectionStore>(MockBehavior.Strict);
             projectionStore
-                .Setup(store => store.GetProjectedFilesAsync("tenant-001", It.IsAny<CancellationToken>()))
+                .Setup(store => store.GetProjectedFilesAsync("tenant-001", It.IsAny<int>(), It.IsAny<int>(), It.IsAny<CancellationToken>()))
                 .ReturnsAsync(new[]
                 {
                     new FileMetadata
@@ -1825,7 +1825,7 @@ namespace Locus.Storage.Tests
             await cleanupService.RecoverOrphanedFilesAsync(_tenant.Object, CancellationToken.None);
 
             Assert.Null(await _metadataRepository.GetAsync("tenant-001", "known-by-projection", CancellationToken.None));
-            projectionStore.Verify(store => store.GetProjectedFilesAsync("tenant-001", It.IsAny<CancellationToken>()), Times.Once);
+            projectionStore.Verify(store => store.GetProjectedFilesAsync("tenant-001", It.IsAny<int>(), It.IsAny<int>(), It.IsAny<CancellationToken>()), Times.Once);
             projectionStore.VerifyNoOtherCalls();
         }
 
@@ -1894,7 +1894,7 @@ namespace Locus.Storage.Tests
                 var projectionStore = new Mock<IQueueProjectionStore>(MockBehavior.Strict);
                 FileMetadata? capturedMetadata = null;
                 projectionStore
-                    .Setup(store => store.GetProjectedFilesAsync("tenant-001", It.IsAny<CancellationToken>()))
+                    .Setup(store => store.GetProjectedFilesAsync("tenant-001", It.IsAny<int>(), It.IsAny<int>(), It.IsAny<CancellationToken>()))
                     .ReturnsAsync(new[]
                     {
                         new FileMetadata
@@ -1938,7 +1938,7 @@ namespace Locus.Storage.Tests
                 Assert.Equal("vol-002", capturedMetadata.VolumeId);
                 Assert.Equal(orphanPath, capturedMetadata.PhysicalPath);
                 Assert.Equal("rebuild-me", capturedMetadata.FileKey);
-                projectionStore.Verify(store => store.GetProjectedFilesAsync("tenant-001", It.IsAny<CancellationToken>()), Times.Once);
+                projectionStore.Verify(store => store.GetProjectedFilesAsync("tenant-001", It.IsAny<int>(), It.IsAny<int>(), It.IsAny<CancellationToken>()), Times.Once);
                 projectionStore.As<IQueueProjectionRecoveryStore>().Verify(store => store.TryAddRecoveredFileAsync(It.IsAny<FileMetadata>(), It.IsAny<CancellationToken>()), Times.Once);
             }
             finally

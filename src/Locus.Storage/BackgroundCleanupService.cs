@@ -15,7 +15,6 @@ namespace Locus.Storage
     public class BackgroundCleanupService : BackgroundService
     {
         private readonly IStorageCleanupService _cleanupService;
-        private readonly IFileScheduler _fileScheduler;
         private readonly ILogger<BackgroundCleanupService> _logger;
         private readonly CleanupOptions _options;
         private readonly LocusStartupCoordinator _startupCoordinator;
@@ -29,15 +28,34 @@ namespace Locus.Storage
         /// <summary>
         /// Initializes a new instance of the <see cref="BackgroundCleanupService"/> class.
         /// </summary>
+        /// <param name="cleanupService">Cleanup operations this loop drives.</param>
+        /// <param name="fileScheduler">
+        /// Ignored. Orphaned-metadata cleanup moved to <see cref="OrphanedMetadataCleanupService"/>;
+        /// this parameter is kept so existing callers keep compiling.
+        /// </param>
+        /// <param name="options">Cleanup options.</param>
+        /// <param name="logger">Logger.</param>
+        /// <param name="startupCoordinator">Startup gate.</param>
         public BackgroundCleanupService(
             IStorageCleanupService cleanupService,
             IFileScheduler fileScheduler,
             CleanupOptions options,
             ILogger<BackgroundCleanupService> logger,
             LocusStartupCoordinator? startupCoordinator = null)
+            : this(cleanupService, options, logger, startupCoordinator)
+        {
+        }
+
+        /// <summary>
+        /// Initializes a new instance of the <see cref="BackgroundCleanupService"/> class.
+        /// </summary>
+        public BackgroundCleanupService(
+            IStorageCleanupService cleanupService,
+            CleanupOptions options,
+            ILogger<BackgroundCleanupService> logger,
+            LocusStartupCoordinator? startupCoordinator = null)
         {
             _cleanupService = cleanupService ?? throw new ArgumentNullException(nameof(cleanupService));
-            _fileScheduler = fileScheduler ?? throw new ArgumentNullException(nameof(fileScheduler));
             _options = options ?? throw new ArgumentNullException(nameof(options));
             _logger = logger ?? throw new ArgumentNullException(nameof(logger));
             _startupCoordinator = startupCoordinator ?? LocusStartupCoordinator.Ready;
@@ -98,20 +116,13 @@ namespace Locus.Storage
                             stoppingToken);
                     }
 
-                    // 3. Remove stale metadata whose physical files are already missing.
-                    // This closes the persistence-loss gap where SQLite still references files that
-                    // no longer exist on disk after an incomplete shutdown or failed delete flush.
-                    var orphanedMetadataRemoved = await _fileScheduler.CleanupOrphanedMetadataAsync(stoppingToken);
-                    if (orphanedMetadataRemoved > 0)
-                    {
-                        _logger.LogInformation(
-                            "Removed {Count} orphaned metadata record(s) whose physical files were missing",
-                            orphanedMetadataRemoved);
-                    }
+                    // 3. Orphaned-metadata reconciliation and orphaned-file recovery are NOT here:
+                    // they run in their own BackgroundService (OrphanedMetadataCleanupService and
+                    // OrphanFileRecoveryService). They walk every record/volume and can take a long
+                    // time, so keeping them out of this loop prevents them from starving the
+                    // deletion step above.
 
-                    // 4. Orphan recovery is now handled by OrphanFileRecoveryService (independent BackgroundService).
-
-                    // 5-6. Combined single-pass cleanup: timed-out and permanently-failed files.
+                    // 4. Combined single-pass cleanup: timed-out and permanently-failed files.
                     // Uses a single GetAllAsync call instead of one per status category.
                     await _cleanupService.CleanupFilesByStatusAsync(
                         _options.CleanupTimedOutFiles ? _options.ProcessingTimeout : null,
@@ -120,7 +131,7 @@ namespace Locus.Storage
                             : _options.FailedFileRetentionPeriod,
                         stoppingToken);
 
-                    // 6. Remove stale corruption backup files left over from rebuild operations.
+                    // 5. Remove stale corruption backup files left over from rebuild operations.
                     if (_options.CleanupInvalidDatabaseBackups)
                     {
                         var (filesRemoved, spaceFreed) = await _cleanupService.CleanupInvalidDatabaseFilesAsync(stoppingToken);
@@ -133,7 +144,7 @@ namespace Locus.Storage
                         }
                     }
 
-                    // 7. Optimize databases (if enabled and due)
+                    // 6. Optimize databases (if enabled and due)
                     if (_options.OptimizeDatabases && ShouldOptimizeDatabases())
                     {
                         _logger.LogInformation("Starting scheduled database optimization...");
@@ -368,6 +379,35 @@ namespace Locus.Storage
         /// Default: 5000.
         /// </summary>
         public int MaxOrphanFilesPerRun { get; set; } = 5000;
+
+        /// <summary>
+        /// Gets or sets the maximum number of metadata records the orphaned-metadata scan inspects
+        /// per cleanup run, across all tenants.
+        /// <para>
+        /// Each record costs one page slot plus a physical existence check, so this bounds how long a
+        /// single pass runs. The remainder is resumed from a saved cursor on the next cycle, so a pass
+        /// never restarts from the beginning of the table.
+        /// </para>
+        /// <para>
+        /// With the covering index on (tenant_id, created_at, file_key) a page is a pure index seek,
+        /// so 200000 records costs a few seconds and covers a multi-million row tenant in a handful of
+        /// cycles at the default interval.
+        /// </para>
+        /// Set to zero to remove the limit and scan every record in one run.
+        /// Default: 200000.
+        /// </summary>
+        public int MaxOrphanMetadataScanPerRun { get; set; } = 200_000;
+
+        /// <summary>
+        /// Gets or sets the interval between orphaned-metadata cleanup passes.
+        /// <para>
+        /// This pass walks each tenant's metadata table to drop rows whose physical file is already
+        /// missing. It runs in <see cref="OrphanedMetadataCleanupService"/> rather than in the main
+        /// cleanup loop so it can never starve physical deletion of completed files.
+        /// </para>
+        /// Default: 15 minutes.
+        /// </summary>
+        public TimeSpan OrphanMetadataCleanupInterval { get; set; } = TimeSpan.FromMinutes(15);
 
         /// <summary>
         /// Gets or sets the maximum number of physical-path lookup results cached in memory

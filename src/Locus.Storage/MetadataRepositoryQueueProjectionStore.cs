@@ -10,7 +10,7 @@ namespace Locus.Storage
     /// <summary>
     /// Adapts <see cref="MetadataRepository"/> to the scheduler-facing projection store contract.
     /// </summary>
-    public sealed class MetadataRepositoryQueueProjectionStore : IQueueProjectionStore, IProjectionSnapshotSource, IQueueProjectionBatchStore, IQueueProjectionRecoveryStore
+    public sealed class MetadataRepositoryQueueProjectionStore : IQueueProjectionStore, IProjectionSnapshotSource, IQueueProjectionBatchStore, IQueueProjectionRecoveryStore, IQueueProjectionKeysetStore
     {
         private readonly MetadataRepository _repository;
 
@@ -123,6 +123,17 @@ namespace Locus.Storage
         IReadOnlyList<FileMetadata> IProjectionSnapshotSource.CaptureProjectedFilesSnapshot(string tenantId)
         {
             return _repository.SnapshotTenantMetadataRaw(tenantId);
+        }
+
+        /// <inheritdoc/>
+        Task<ProjectedFilesPage> IQueueProjectionKeysetStore.GetProjectedFilesAfterKeyAsync(
+            string tenantId,
+            string? afterCreatedAt,
+            string? afterFileKey,
+            int take,
+            CancellationToken ct)
+        {
+            return _repository.GetPageAfterKeyAsync(tenantId, afterCreatedAt, afterFileKey, take, ct);
         }
     }
 }

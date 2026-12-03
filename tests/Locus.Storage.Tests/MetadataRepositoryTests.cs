@@ -1442,6 +1442,10 @@ namespace Locus.Storage.Tests
             Assert.Contains("idx_files_tenant_status_last_failed_at", indexes);
             Assert.Contains("idx_files_tenant_physical_path", indexes);
             Assert.Contains("idx_files_tenant_status_created_at", indexes);
+            // Backs the paged/keyset tenant listings. Without it SQLite satisfies
+            // ORDER BY created_at, file_key with a temp B-tree over the whole tenant, which made a
+            // single orphan-scan page take tens of seconds at production scale.
+            Assert.Contains("idx_files_tenant_created_at_file_key", indexes);
         }
 
         [Fact]
@@ -1919,6 +1923,160 @@ WHERE file_key = $file_key;";
             using var command = connection.CreateCommand();
             command.CommandText = "SELECT COUNT(1) FROM files;";
             return (long)command.ExecuteScalar()!;
+        }
+
+        [Fact]
+        public async Task GetPageAfterKeyAsync_ReturnsPagesInCreatedAtFileKeyOrderWithoutGapsOrRepeats()
+        {
+            var baseTime = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+
+            // Deliberately reuse timestamps so paging has to break ties on file_key.
+            for (var i = 0; i < 250; i++)
+            {
+                await _repository.AddOrUpdateAsync(new FileMetadata
+                {
+                    FileKey = $"key-{(char)('a' + (i % 5))}{i:D4}",
+                    TenantId = _tenantId,
+                    VolumeId = "default",
+                    PhysicalPath = $"/data/key-{i:D4}.dcm",
+                    DirectoryPath = "/data",
+                    CreatedAt = baseTime.AddSeconds(i / 5),
+                    Status = FileProcessingStatus.Completed,
+                    CompletedAt = baseTime.AddMinutes(1)
+                }, CancellationToken.None);
+            }
+
+            var seen = new System.Collections.Generic.List<string>();
+            string? afterCreatedAt = null;
+            string? afterFileKey = null;
+
+            while (true)
+            {
+                var page = await _repository.GetPageAfterKeyAsync(
+                    _tenantId, afterCreatedAt, afterFileKey, 40, CancellationToken.None);
+
+                if (page.Files.Count == 0)
+                    break;
+
+                foreach (var file in page.Files)
+                    seen.Add(file.FileKey);
+
+                afterCreatedAt = page.NextCreatedAt;
+                afterFileKey = page.NextFileKey;
+            }
+
+            Assert.Equal(250, seen.Count);
+            Assert.Equal(seen.Count, seen.Distinct().Count());
+
+            var ordered = await _repository.GetByTenantAsync(_tenantId, 0, 250, CancellationToken.None);
+            Assert.Equal(ordered.Select(f => f.FileKey), seen);
+        }
+
+        [Fact]
+        public async Task GetPageAfterKeyAsync_ReturnsEmptyPageWithNullCursorWhenTenantHasNoRows()
+        {
+            var page = await _repository.GetPageAfterKeyAsync(
+                "tenant-with-no-rows", null, null, 10, CancellationToken.None);
+
+            Assert.Empty(page.Files);
+            Assert.Null(page.NextCreatedAt);
+            Assert.Null(page.NextFileKey);
+            Assert.Empty(ProjectedFilesPage.Empty.Files);
+        }
+
+        [Fact]
+        public async Task GetPageAfterKeyAsync_RejectsHalfSuppliedCursor()
+        {
+            await Assert.ThrowsAsync<ArgumentException>(() =>
+                _repository.GetPageAfterKeyAsync(
+                    _tenantId, "2026-01-01T00:00:00.0000000Z", null, 10, CancellationToken.None));
+
+            await Assert.ThrowsAsync<ArgumentException>(() =>
+                _repository.GetPageAfterKeyAsync(
+                    _tenantId, null, "file-key", 10, CancellationToken.None));
+        }
+
+        [Fact]
+        public async Task GetPageAfterKeyAsync_AdvancesPastEmptyCreatedAtCursor()
+        {
+            // An empty created_at must still be a usable cursor. If emptiness were mistaken for
+            // "no cursor", the scan would re-read page one forever and never reach the tail.
+            var dbPath = Path.Combine(_metadataDir, "tenant-empty-created-at", "metadata.db");
+            _fileSystem.Directory.CreateDirectory(Path.GetDirectoryName(dbPath)!);
+            await _repository.AddOrUpdateAsync(new FileMetadata
+            {
+                FileKey = "empty-created-at",
+                TenantId = "tenant-empty-created-at",
+                VolumeId = "default",
+                PhysicalPath = "/data/empty.dcm",
+                DirectoryPath = "/data",
+                CreatedAt = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc),
+                Status = FileProcessingStatus.Completed
+            }, CancellationToken.None);
+            using (var connection = new SqliteConnection($"Data Source={dbPath}"))
+            {
+                connection.Open();
+                connection.Execute("UPDATE files SET created_at = '' WHERE file_key = 'empty-created-at';");
+            }
+
+            var repository = new MetadataRepository(
+                _fileSystem,
+                new Mock<ILogger<MetadataRepository>>().Object,
+                _metadataDir);
+
+            var first = await repository.GetPageAfterKeyAsync(
+                "tenant-empty-created-at", null, null, 10, CancellationToken.None);
+
+            Assert.Single(first.Files);
+            Assert.Equal(string.Empty, first.NextCreatedAt);
+            Assert.Equal("empty-created-at", first.NextFileKey);
+
+            var second = await repository.GetPageAfterKeyAsync(
+                "tenant-empty-created-at", first.NextCreatedAt, first.NextFileKey, 10, CancellationToken.None);
+
+            // Progress, not a re-read of page one.
+            Assert.Empty(second.Files);
+        }
+
+        [Fact]
+        public async Task TenantListing_IsServedByCoveringIndexWithoutTempBTreeSort()
+        {
+            await _repository.AddOrUpdateAsync(new FileMetadata
+            {
+                FileKey = "plan-0001",
+                TenantId = _tenantId,
+                VolumeId = "default",
+                PhysicalPath = "/data/plan-0001.dcm",
+                DirectoryPath = "/data",
+                CreatedAt = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc),
+                Status = FileProcessingStatus.Completed,
+                CompletedAt = new DateTime(2026, 1, 1, 0, 1, 0, DateTimeKind.Utc)
+            }, CancellationToken.None);
+
+            var dbPath = Path.Combine(_metadataDir, _tenantId, "metadata.db");
+            using var connection = new SqliteConnection($"Data Source={dbPath}");
+            connection.Open();
+
+            // EXPLAIN QUERY PLAN yields (id, parent, notused, detail); the detail column is the last one.
+            var plan = new System.Collections.Generic.List<string>();
+            using (var command = connection.CreateCommand())
+            {
+                command.CommandText = @"EXPLAIN QUERY PLAN
+                    SELECT * FROM files
+                    WHERE tenant_id = @tenantId
+                    ORDER BY created_at ASC, file_key ASC
+                    LIMIT 500;";
+                command.Parameters.AddWithValue("@tenantId", _tenantId);
+
+                using var reader = command.ExecuteReader();
+                while (reader.Read())
+                    plan.Add(reader.GetString(3));
+            }
+
+            // A temp B-tree here means SQLite sorts the whole tenant on every page read, which is what
+            // made a single orphan-scan page take ~95s on a 1.9M-row production database.
+            Assert.DoesNotContain(plan, step => step.Contains("TEMP B-TREE"));
+            Assert.Contains(plan, step => step.Contains("idx_files_tenant_created_at_file_key"));
         }
 
         private sealed class CheckpointFailingMetadataRepository : MetadataRepository
