@@ -247,11 +247,16 @@ The current sample includes the major runtime surfaces:
   the cleanup database.
 - `OrphanRecoveryOptions` and `CleanupOptions` cover startup/periodic recovery, timeout reset,
   completed-file reaping, dead-letter handling, retired-volume metadata handling, invalid database
-  backup cleanup, database optimization, and junk-file cleanup.
+  backup cleanup, database optimization, junk-file cleanup, and orphaned-metadata reconciliation.
 
 `CleanupOptions.CleanupJunkFiles` enables a background recursive sweep for common system files such as
 `Thumbs.db`, `.DS_Store`, and `desktop.ini`. `JunkFileCleanupInterval` controls the minimum time between
 those heavier volume scans, independent from the normal status cleanup cadence.
+
+Orphaned-metadata reconciliation runs on its own schedule (`OrphanMetadataCleanupInterval`, default 15
+minutes) rather than inside the main cleanup loop, so a full tenant walk cannot delay completed-file
+deletion. `MaxOrphanMetadataScanPerRun` (default 200000, `0` = unlimited) caps how many records one pass
+inspects; the remainder resumes from a saved cursor on the next pass.
 
 ### Continuous FileWatcher ingestion
 
