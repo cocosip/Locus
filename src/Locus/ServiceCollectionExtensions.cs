@@ -491,9 +491,15 @@ namespace Locus
                     options.CleanupOptions,
                     sp.GetRequiredService<ILogger<BackgroundCleanupService>>(),
                     sp.GetRequiredService<LocusStartupCoordinator>()));
+            }
 
-                // Orphaned-metadata reconciliation is a full-tenant walk, so it runs on its own
-                // schedule instead of inside the deletion loop it used to block.
+            // Orphaned-metadata reconciliation is a full-tenant walk, so it runs on its own schedule
+            // instead of inside the deletion loop it used to block. It is registered outside the
+            // CleanupOptions.Enabled guard on purpose: disabling physical deletion must not silently
+            // disable metadata reconciliation. Set OrphanMetadataCleanupInterval to 00:00:00 to turn
+            // this pass off on its own.
+            if (options.CleanupOptions.OrphanMetadataCleanupInterval > TimeSpan.Zero)
+            {
                 services.AddHostedService(sp => new OrphanedMetadataCleanupService(
                     sp.GetRequiredService<IFileScheduler>(),
                     options.CleanupOptions,

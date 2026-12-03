@@ -75,6 +75,17 @@ namespace Locus.Storage
         public const int DefaultMaxOrphanMetadataScanPerRun = 200_000;
 
         /// <summary>
+        /// Number of metadata records the orphaned-metadata scan reads per page.
+        /// </summary>
+        /// <remarks>
+        /// The scan saves its resume cursor once per completed page, so the per-run budget is
+        /// rounded up to a whole number of pages. A budget smaller than one page would otherwise
+        /// stop mid-page forever: the cursor would never advance and the tail of the table would
+        /// never be reconciled.
+        /// </remarks>
+        internal const int OrphanScanPageSize = 500;
+
+        /// <summary>
         /// Initializes a new instance of the <see cref="FileScheduler"/> class.
         /// </summary>
         public FileScheduler(
@@ -117,7 +128,18 @@ namespace Locus.Storage
             _enableBackgroundTimedOutReclaim = enableBackgroundTimedOutReclaim;
             _nextBackgroundTimedOutReclaimTicks = new ConcurrentDictionary<string, long>(StringComparer.Ordinal);
             _scheduledBackgroundTimedOutReclaims = new ConcurrentDictionary<string, byte>(StringComparer.Ordinal);
-            _maxOrphanMetadataScanPerRun = Math.Max(0, maxOrphanMetadataScanPerRun);
+            if (maxOrphanMetadataScanPerRun < 0)
+            {
+                // Zero is the documented "unlimited" sentinel, so a negative value must not be
+                // clamped to it: that would silently disable the bound instead of surfacing the
+                // misconfiguration. Fail fast so it is caught at startup rather than in production.
+                throw new ArgumentOutOfRangeException(
+                    nameof(maxOrphanMetadataScanPerRun),
+                    maxOrphanMetadataScanPerRun,
+                    "MaxOrphanMetadataScanPerRun cannot be negative. Use 0 for unlimited.");
+            }
+
+            _maxOrphanMetadataScanPerRun = RoundUpToWholePages(maxOrphanMetadataScanPerRun);
             ValidateLegacyNonJournalMode();
             ValidateTimedOutReclaimOptions();
         }
@@ -775,17 +797,43 @@ namespace Locus.Storage
         }
 
 
+        private static int RoundUpToWholePages(int budget)
+        {
+            if (budget <= 0)
+                return budget;
+
+            var remainder = budget % OrphanScanPageSize;
+            if (remainder == 0)
+                return budget;
+
+            var rounded = budget - remainder + OrphanScanPageSize;
+            // Guard the addition above; a budget near int.MaxValue keeps its own bound instead.
+            return rounded < budget ? budget : rounded;
+        }
+
         /// <inheritdoc/>
         public async Task<int> CleanupOrphanedMetadataAsync(CancellationToken ct = default)
         {
-            const int pageSize = 500;
+            const int pageSize = OrphanScanPageSize;
             var removedCount = 0;
             var scannedCount = 0;
             var budgetReached = false;
             var useKeysetPaging = _projectionStore is IQueueProjectionKeysetStore;
-            var tenantIds = await _projectionStore.GetProjectedTenantIdsAsync(ct).ConfigureAwait(false);
+            var tenantIds = (await _projectionStore.GetProjectedTenantIdsAsync(ct).ConfigureAwait(false)).ToList();
             if (tenantIds.Count == 0)
                 return 0;
+
+            // Drop cursors for tenants that no longer exist, so a tenant that disappears mid-scan
+            // does not leak its resume position for the lifetime of the process.
+            if (_orphanScanCursors.Count > 0)
+            {
+                var liveTenants = new HashSet<string>(tenantIds, StringComparer.Ordinal);
+                foreach (var key in _orphanScanCursors.Keys)
+                {
+                    if (!liveTenants.Contains(key))
+                        _orphanScanCursors.TryRemove(key, out _);
+                }
+            }
 
             // Process one tenant at a time to avoid allocating a single list of all files
             // across every tenant (O(total_files) memory spike -> O(max_tenant_files) peak).
@@ -796,6 +844,11 @@ namespace Locus.Storage
             // tenant therefore keeps its own resume cursor and the tenant order rotates between runs;
             // without both, a run that always starts at the first tenant would re-read the same head
             // of the table forever and the tail would never be reconciled.
+            //
+            // The budget is only checked between pages, never inside one. The cursor is a page
+            // boundary, so stopping mid-page would leave it unchanged and the next run would re-read
+            // the same rows forever. The constructor rounds the budget up to a whole number of pages
+            // so this can never make a run unbounded in practice.
             // Rotation is folded modulo the tenant count up front so the (rotation + offset) sum below
             // cannot overflow, and the uint cast keeps a wrapped counter from turning negative.
             var rotation = (int)((uint)Interlocked.Increment(ref _orphanScanTenantRotation) % (uint)tenantIds.Count);
@@ -845,12 +898,6 @@ namespace Locus.Storage
 
                     foreach (var candidateMetadata in page)
                     {
-                        if (_maxOrphanMetadataScanPerRun > 0 && scannedCount >= _maxOrphanMetadataScanPerRun)
-                        {
-                            budgetReached = true;
-                            break;
-                        }
-
                         scannedCount++;
                         var metadata = candidateMetadata;
 
@@ -974,12 +1021,8 @@ namespace Locus.Storage
                         }
                     }
 
-                    if (budgetReached)
-                        break;
-
-                    // Advance only after the whole page was processed. If the budget cut this page
-                    // short, the cursor stays at the page start so the same page is re-read next run
-                    // (re-reading is harmless: rows already removed simply are not there any more).
+                    // Advance after the whole page was processed. Pages are always processed
+                    // completely, so the saved cursor always moves forward.
                     if (useKeysetPaging)
                     {
                         afterCreatedAt = nextCreatedAt;
@@ -1000,6 +1043,14 @@ namespace Locus.Storage
                     }
 
                     ct.ThrowIfCancellationRequested();
+
+                    // Budget is enforced only at page boundaries, which is what keeps the cursor
+                    // moving. Checked after the advance above so progress is always persisted.
+                    if (_maxOrphanMetadataScanPerRun > 0 && scannedCount >= _maxOrphanMetadataScanPerRun)
+                    {
+                        budgetReached = true;
+                        break;
+                    }
                 }
 
                 if (budgetReached)

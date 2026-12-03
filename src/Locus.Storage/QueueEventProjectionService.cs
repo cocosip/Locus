@@ -1765,6 +1765,11 @@ namespace Locus.Storage
         {
             ct.ThrowIfCancellationRequested();
 
+            // Deliberately materialized for the fallback branch: a projection snapshot must describe a
+            // single consistent instant. Streaming it page by page would let a concurrent write land
+            // between pages and produce a snapshot that never existed. IProjectionSnapshotSource is the
+            // atomic path and the built-in store implements it, so this allocation only happens for a
+            // custom store that offers no snapshot primitive.
             IReadOnlyList<FileMetadata> metadata = _projectionStore is IProjectionSnapshotSource snapshotSource
                 ? snapshotSource.CaptureProjectedFilesSnapshot(tenantId)
                 : (await _projectionStore.GetProjectedFilesAsync(tenantId, ct).ConfigureAwait(false)).ToArray();
@@ -1866,14 +1871,26 @@ namespace Locus.Storage
 
         private async Task ClearTenantProjectionAsync(string tenantId, CancellationToken ct)
         {
-            var metadataEntries = await _projectionStore.GetProjectedFilesAsync(tenantId, ct).ConfigureAwait(false);
+            // Two phases on purpose. Rows must not be removed while the pager is still walking them:
+            // the offset fallback used by custom stores would shift rows into offsets it already
+            // covered and silently skip records. Collecting the keys first keeps the pager read-only
+            // and holds only keys (instead of whole FileMetadata instances) in memory.
+            var fileKeys = new List<string>();
+            await foreach (var page in ProjectionPageScan
+                .EnumerateAsync(_projectionStore, tenantId, ProjectionPageScan.DefaultPageSize, ct)
+                .ConfigureAwait(false))
+            {
+                foreach (var metadata in page)
+                    fileKeys.Add(metadata.FileKey);
+            }
+
             var projectionBatch = BeginProjectionBatch(tenantId);
             try
             {
-                foreach (var metadata in metadataEntries)
+                foreach (var fileKey in fileKeys)
                 {
                     ct.ThrowIfCancellationRequested();
-                    await RemoveProjectedFileAsync(tenantId, metadata.FileKey, ct).ConfigureAwait(false);
+                    await RemoveProjectedFileAsync(tenantId, fileKey, ct).ConfigureAwait(false);
                 }
 
                 if (projectionBatch != null)
@@ -1957,13 +1974,29 @@ namespace Locus.Storage
             if (_quotaMaintenanceStore == null)
                 return;
 
-            var metadataEntries = (await _projectionStore.GetProjectedFilesAsync(tenantId, ct).ConfigureAwait(false))
-                .Where(ActiveQuotaMetadata.CountsTowardActiveQuota)
-                .ToArray();
-            var expectedTenantCount = metadataEntries.Length;
-            var expectedDirectoryCounts = metadataEntries
-                .GroupBy(metadata => NormalizeDirectoryPath(metadata.DirectoryPath), StringComparer.Ordinal)
-                .ToDictionary(group => group.Key, group => group.Count(), StringComparer.Ordinal);
+            // Streamed and accumulated in one pass instead of materializing the tenant plus a LINQ
+            // GroupBy allocation just to obtain two counts. This is a multi-page read rather than a
+            // single atomic snapshot, which is acceptable here: the counts repair quota drift and
+            // are already best-effort against concurrent adds and deletes.
+            var expectedTenantCount = 0;
+            var expectedDirectoryCounts = new Dictionary<string, int>(StringComparer.Ordinal);
+
+            await foreach (var page in ProjectionPageScan
+                .EnumerateAsync(_projectionStore, tenantId, ProjectionPageScan.DefaultPageSize, ct)
+                .ConfigureAwait(false))
+            {
+                foreach (var metadata in page)
+                {
+                    if (!ActiveQuotaMetadata.CountsTowardActiveQuota(metadata))
+                        continue;
+
+                    expectedTenantCount++;
+
+                    var directoryPath = NormalizeDirectoryPath(metadata.DirectoryPath);
+                    expectedDirectoryCounts.TryGetValue(directoryPath, out var existingCount);
+                    expectedDirectoryCounts[directoryPath] = existingCount + 1;
+                }
+            }
 
             using (var rebuildHandle = await _quotaMaintenanceStore.BeginDatabaseRebuildAsync(tenantId, ct).ConfigureAwait(false))
             {

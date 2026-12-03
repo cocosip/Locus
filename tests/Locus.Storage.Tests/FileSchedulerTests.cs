@@ -2430,5 +2430,125 @@ namespace Locus.Storage.Tests
             Assert.Equal(totalFiles - 1, removedCount);
             Assert.Empty(await _repository.GetByTenantAsync("tenant-001", CancellationToken.None));
         }
+
+        [Theory]
+        [InlineData(1)]
+        [InlineData(250)]
+        [InlineData(499)]
+        public async Task CleanupOrphanedMetadataAsync_BudgetSmallerThanOnePageStillAdvancesCursor(int budget)
+        {
+            // Regression: the saved cursor is a page boundary, so a run that stopped mid-page left it
+            // unchanged and the next run re-read the same rows forever. Any budget below one page used
+            // to strand every orphan past the first page. The constructor rounds the budget up to whole
+            // pages, so a sub-page value must still drain the tenant across runs.
+            const int totalFiles = 1300;
+            const int firstOrphan = 1000;
+            var createdAt = DateTime.UtcNow.AddHours(-1);
+
+            for (var i = 0; i < totalFiles; i++)
+            {
+                var physicalPath = Path.Combine(_metadataDir, $"subpage-{i:D4}.dat");
+                if (i < firstOrphan)
+                    _fileSystem.File.WriteAllText(physicalPath, "x");
+
+                await _repository.AddOrUpdateAsync(new FileMetadata
+                {
+                    FileKey = $"subpage-{i:D4}",
+                    TenantId = "tenant-001",
+                    DirectoryPath = "/docs",
+                    PhysicalPath = physicalPath,
+                    CreatedAt = createdAt.AddTicks(i),
+                    Status = FileProcessingStatus.Completed,
+                    CompletedAt = createdAt.AddMinutes(1)
+                }, CancellationToken.None);
+            }
+
+            var scheduler = new FileScheduler(
+                _repository,
+                _fileSystem,
+                _logger.Object,
+                allowLegacyNonJournalMode: true,
+                maxOrphanMetadataScanPerRun: budget);
+
+            var removed = 0;
+            for (var run = 0; run < 10; run++)
+                removed += await scheduler.CleanupOrphanedMetadataAsync(CancellationToken.None);
+
+            var remaining = (await _repository.GetByTenantAsync("tenant-001", CancellationToken.None)).ToList();
+
+            Assert.Equal(totalFiles - firstOrphan, removed);
+            Assert.All(remaining, metadata => Assert.True(
+                metadata.FileKey.CompareTo($"subpage-{firstOrphan:D4}") < 0,
+                $"tail orphan {metadata.FileKey} was never reconciled with budget {budget}"));
+            Assert.Equal(firstOrphan, remaining.Count);
+        }
+
+        [Theory]
+        [InlineData(-1)]
+        [InlineData(int.MinValue)]
+        public void Constructor_WithNegativeOrphanMetadataScanBudget_Throws(int budget)
+        {
+            // Zero is the documented "unlimited" sentinel, so a negative value must not be clamped to
+            // it. Clamping would silently disable the bound the option exists to provide.
+            var ex = Assert.Throws<ArgumentOutOfRangeException>(() => new FileScheduler(
+                _repository,
+                _fileSystem,
+                _logger.Object,
+                allowLegacyNonJournalMode: true,
+                maxOrphanMetadataScanPerRun: budget));
+
+            Assert.Contains("MaxOrphanMetadataScanPerRun", ex.Message);
+        }
+
+        [Fact]
+        public async Task CleanupOrphanedMetadataAsync_ForgetsCursorOfTenantThatNoLongerExists()
+        {
+            // A tenant that disappears mid-scan must not leave its resume cursor behind for the
+            // lifetime of the process.
+            const int totalFiles = 700;
+            var createdAt = DateTime.UtcNow.AddHours(-1);
+
+            for (var i = 0; i < totalFiles; i++)
+            {
+                await _repository.AddOrUpdateAsync(new FileMetadata
+                {
+                    FileKey = $"gone-{i:D4}",
+                    TenantId = "tenant-gone",
+                    PhysicalPath = Path.Combine(_metadataDir, $"gone-{i:D4}.dat"),
+                    CreatedAt = createdAt.AddTicks(i),
+                    Status = FileProcessingStatus.Completed,
+                    CompletedAt = createdAt.AddMinutes(1)
+                }, CancellationToken.None);
+            }
+
+            var scheduler = new FileScheduler(
+                _repository,
+                _fileSystem,
+                _logger.Object,
+                allowLegacyNonJournalMode: true,
+                maxOrphanMetadataScanPerRun: 500);
+
+            // First run stops at the budget and therefore leaves a cursor for tenant-gone.
+            await scheduler.CleanupOrphanedMetadataAsync(CancellationToken.None);
+
+            var cursorsField = typeof(FileScheduler).GetField(
+                "_orphanScanCursors",
+                System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+            Assert.True(ContainsCursor(cursorsField.GetValue(scheduler)!, "tenant-gone"));
+
+            // Drop every remaining row for the tenant so it no longer reports any projected tenant id.
+            foreach (var metadata in (await _repository.GetByTenantAsync("tenant-gone", CancellationToken.None)).ToList())
+                await _repository.RemoveAsync("tenant-gone", metadata.FileKey, CancellationToken.None);
+
+            await scheduler.CleanupOrphanedMetadataAsync(CancellationToken.None);
+
+            Assert.False(ContainsCursor(cursorsField.GetValue(scheduler)!, "tenant-gone"));
+        }
+
+        private static bool ContainsCursor(object cursors, string tenantId)
+        {
+            var dictionary = (System.Collections.IDictionary)cursors;
+            return dictionary.Contains(tenantId);
+        }
     }
 }

@@ -393,7 +393,12 @@ namespace Locus.Storage
         /// so 200000 records costs a few seconds and covers a multi-million row tenant in a handful of
         /// cycles at the default interval.
         /// </para>
+        /// <para>
+        /// A non-zero value is rounded up to a whole number of 500-record pages, because the scan saves
+        /// its resume position once per page. A budget below one page therefore behaves like one page.
+        /// </para>
         /// Set to zero to remove the limit and scan every record in one run.
+        /// Negative values are rejected.
         /// Default: 200000.
         /// </summary>
         public int MaxOrphanMetadataScanPerRun { get; set; } = 200_000;
@@ -405,6 +410,12 @@ namespace Locus.Storage
         /// missing. It runs in <see cref="OrphanedMetadataCleanupService"/> rather than in the main
         /// cleanup loop so it can never starve physical deletion of completed files.
         /// </para>
+        /// <para>
+        /// This option controls the pass on its own: it is not affected by <see cref="Enabled"/>, so
+        /// disabling physical cleanup does not silently disable metadata reconciliation.
+        /// </para>
+        /// Set to <see cref="TimeSpan.Zero"/> to disable the pass without disabling the rest of cleanup.
+        /// Negative values are rejected.
         /// Default: 15 minutes.
         /// </summary>
         public TimeSpan OrphanMetadataCleanupInterval { get; set; } = TimeSpan.FromMinutes(15);

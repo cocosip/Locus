@@ -558,7 +558,7 @@ namespace Locus.Storage.Data
                 var projectionState = await _queueProjectionMaintenanceService
                     .RebuildTenantAsync(tenantId, ct)
                     .ConfigureAwait(false);
-                var rebuiltFiles = (await _projectionStore.GetProjectedFilesAsync(tenantId, ct).ConfigureAwait(false)).Count;
+                var rebuiltFiles = await CountProjectedFilesAsync(tenantId, ct).ConfigureAwait(false);
                 if (rebuiltFiles == 0 && HasAnyPhysicalFilesForTenant(tenantId, volumePaths))
                 {
                     _logger.LogWarning(
@@ -596,15 +596,13 @@ namespace Locus.Storage.Data
         {
             try
             {
-                var projectedMetadata = await _projectionStore.GetProjectedFilesAsync(tenantId, ct).ConfigureAwait(false);
-                var metadataCount = projectedMetadata.Count;
+                var metadataCount = await CountProjectedFilesAsync(tenantId, ct).ConfigureAwait(false);
                 if (metadataCount == 0 && _queueProjectionMaintenanceService != null)
                 {
                     var projectionState = await _queueProjectionMaintenanceService
                         .RebuildTenantAsync(tenantId, ct)
                         .ConfigureAwait(false);
-                    projectedMetadata = await _projectionStore.GetProjectedFilesAsync(tenantId, ct).ConfigureAwait(false);
-                    metadataCount = projectedMetadata.Count;
+                    metadataCount = await CountProjectedFilesAsync(tenantId, ct).ConfigureAwait(false);
 
                     if (metadataCount > 0)
                     {
@@ -635,11 +633,20 @@ namespace Locus.Storage.Data
                     return true;
                 }
 
-                var expectedDirectoryCounts = projectedMetadata
-                    .GroupBy(
-                        metadata => DirectoryPathNormalizer.Normalize(metadata.DirectoryPath),
-                        StringComparer.Ordinal)
-                    .ToDictionary(group => group.Key, group => group.Count(), StringComparer.Ordinal);
+                // Streamed after the emptiness check above, so a tenant that has no metadata never
+                // pays for a second walk.
+                var expectedDirectoryCounts = new Dictionary<string, int>(StringComparer.Ordinal);
+                await foreach (var page in ProjectionPageScan
+                    .EnumerateAsync(_projectionStore, tenantId, ProjectionPageScan.DefaultPageSize, ct)
+                    .ConfigureAwait(false))
+                {
+                    foreach (var metadata in page)
+                    {
+                        var directoryPath = DirectoryPathNormalizer.Normalize(metadata.DirectoryPath);
+                        expectedDirectoryCounts.TryGetValue(directoryPath, out var existingCount);
+                        expectedDirectoryCounts[directoryPath] = existingCount + 1;
+                    }
+                }
 
                 result.RecordsRebuilt = await ApplyRebuiltQuotaCountsAsync(
                     tenantId,
@@ -663,6 +670,22 @@ namespace Locus.Storage.Data
                 result.Errors.Add($"Metadata-based quota recovery failed: {ex.Message}");
                 return false;
             }
+        }
+
+        /// <summary>
+        /// Counts a tenant's projected files without materializing the whole tenant.
+        /// </summary>
+        private async Task<int> CountProjectedFilesAsync(string tenantId, CancellationToken ct)
+        {
+            var count = 0;
+            await foreach (var page in ProjectionPageScan
+                .EnumerateAsync(_projectionStore, tenantId, ProjectionPageScan.DefaultPageSize, ct)
+                .ConfigureAwait(false))
+            {
+                count += page.Count;
+            }
+
+            return count;
         }
 
         private async Task<int> ApplyRebuiltQuotaCountsAsync(

@@ -371,7 +371,7 @@ namespace Locus.Storage.Tests
 
             var projectionStore = new Mock<IQueueProjectionStore>(MockBehavior.Strict);
             projectionStore
-                .Setup(x => x.GetProjectedFilesAsync(tenantId, It.IsAny<CancellationToken>()))
+                .Setup(x => x.GetProjectedFilesAsync(tenantId, 0, It.IsAny<int>(), It.IsAny<CancellationToken>()))
                 .ReturnsAsync(new[]
                 {
                     new FileMetadata
@@ -405,7 +405,9 @@ namespace Locus.Storage.Tests
             Assert.True(result.Success);
             Assert.Equal(1, result.RecordsRebuilt);
             projectionMaintenance.Verify(x => x.RebuildTenantAsync(tenantId, It.IsAny<CancellationToken>()), Times.Once);
-            projectionStore.Verify(x => x.GetProjectedFilesAsync(tenantId, It.IsAny<CancellationToken>()), Times.Once);
+            projectionStore.Verify(
+                x => x.GetProjectedFilesAsync(tenantId, 0, It.IsAny<int>(), It.IsAny<CancellationToken>()),
+                Times.AtLeastOnce);
         }
 
         [Fact]
@@ -757,7 +759,7 @@ namespace Locus.Storage.Tests
             var tenantId = $"tenant-rebuild-quota-projection-{Guid.NewGuid().ToString("N").Substring(0, 8)}";
             var projectionStore = new Mock<IQueueProjectionStore>(MockBehavior.Strict);
             projectionStore
-                .Setup(x => x.GetProjectedFilesAsync(tenantId, It.IsAny<CancellationToken>()))
+                .Setup(x => x.GetProjectedFilesAsync(tenantId, 0, It.IsAny<int>(), It.IsAny<CancellationToken>()))
                 .ReturnsAsync(new[]
                 {
                     new FileMetadata
@@ -789,7 +791,9 @@ namespace Locus.Storage.Tests
 
             Assert.True(result.Success);
             Assert.True(result.RecordsRebuilt >= 2);
-            projectionStore.Verify(x => x.GetProjectedFilesAsync(tenantId, It.IsAny<CancellationToken>()), Times.Once);
+            projectionStore.Verify(
+                x => x.GetProjectedFilesAsync(tenantId, 0, It.IsAny<int>(), It.IsAny<CancellationToken>()),
+                Times.AtLeastOnce);
 
             var quotas = (await _quotaRepository.GetAllAsync(tenantId, default)).ToArray();
             Assert.Contains(quotas, q => q.DirectoryPath == "/logical/inbox" && q.CurrentCount == 1);
@@ -802,7 +806,7 @@ namespace Locus.Storage.Tests
             var tenantId = $"tenant-rebuild-quota-maint-{Guid.NewGuid().ToString("N").Substring(0, 8)}";
             var projectionStore = new Mock<IQueueProjectionStore>(MockBehavior.Strict);
             projectionStore
-                .Setup(x => x.GetProjectedFilesAsync(tenantId, It.IsAny<CancellationToken>()))
+                .Setup(x => x.GetProjectedFilesAsync(tenantId, 0, It.IsAny<int>(), It.IsAny<CancellationToken>()))
                 .ReturnsAsync(new[]
                 {
                     new FileMetadata

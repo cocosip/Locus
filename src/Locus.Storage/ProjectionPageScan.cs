@@ -10,6 +10,19 @@ namespace Locus.Storage
     /// Streams a tenant's projected metadata in <c>created_at, file_key</c> order one page at a time,
     /// so callers that must look at every record never materialize the whole tenant at once.
     /// </summary>
+    /// <remarks>
+    /// Keyset paging is stable under concurrent deletion. The offset fallback used by custom
+    /// <see cref="IQueueProjectionStore"/> implementations is not: deleting a row shifts every later
+    /// row down into an offset this enumerator already covered, so the next page would silently skip
+    /// one row per deletion.
+    /// <para>
+    /// Callers must therefore not remove rows they received from this enumerator while it is still
+    /// running. Every current caller only reads. A store that needs deletion during iteration must
+    /// implement <see cref="IQueueProjectionKeysetStore"/>, which the built-in SQLite store does.
+    /// </para>
+    /// </remarks>
+    /// ponytail: the offset fallback assumes read-only consumption; upgrade to keyset paging (already
+    /// implemented by the built-in store) if a caller ever needs to delete while iterating.
     internal static class ProjectionPageScan
     {
         /// <summary>

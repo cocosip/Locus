@@ -37,6 +37,17 @@ namespace Locus.Storage
             _options = options ?? throw new ArgumentNullException(nameof(options));
             _logger = logger ?? throw new ArgumentNullException(nameof(logger));
             _startupCoordinator = startupCoordinator ?? LocusStartupCoordinator.Ready;
+
+            if (_options.OrphanMetadataCleanupInterval < TimeSpan.Zero)
+            {
+                // Task.Delay rejects a negative interval outside the loop's try/catch, which would
+                // fault this hosted service and (under the framework default) stop the whole host.
+                // Reject the value at construction instead, where the failure names the option.
+                throw new ArgumentOutOfRangeException(
+                    nameof(options),
+                    _options.OrphanMetadataCleanupInterval,
+                    "OrphanMetadataCleanupInterval cannot be negative. Use 00:00:00 to disable the pass.");
+            }
         }
 
         /// <inheritdoc/>
@@ -55,6 +66,15 @@ namespace Locus.Storage
                 "OrphanedMetadataCleanupService started (Interval={Interval}, MaxScanPerRun={MaxScan})",
                 _options.OrphanMetadataCleanupInterval,
                 _options.MaxOrphanMetadataScanPerRun);
+
+            if (_options.OrphanMetadataCleanupInterval == TimeSpan.Zero)
+            {
+                // Zero disables the pass without disabling the rest of cleanup. This lets an
+                // operator keep physical deletion running while turning reconciliation off.
+                _logger.LogInformation(
+                    "OrphanedMetadataCleanupService is disabled because OrphanMetadataCleanupInterval is 00:00:00");
+                return;
+            }
 
             // Wait out the initial delay before the first pass, matching the other cleanup workers.
             if (_options.InitialDelay > TimeSpan.Zero)
