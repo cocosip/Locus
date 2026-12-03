@@ -1,149 +1,167 @@
-# GitHub Actions CI/CD 配置说明
+# GitHub Actions CI/CD Configuration
 
-## 统一约定
+## Shared conventions
 
-Locus 与 obconnector-dotnet 使用同一套 CI/CD 约定（差异只在项目特定的构建/校验步骤）：
+Locus and obconnector-dotnet follow the same CI/CD conventions; only the project-specific
+build and verification steps differ:
 
-| 项目 | 约定 |
+| Area | Convention |
 | --- | --- |
-| 触发 | 默认分支 push、指向默认分支的 PR → 编译 + 测试；版本 tag push → 编译 + 测试 + 打包 + 发布 |
-| 不触发 | 其他分支（含 `dev`）、非版本 tag |
-| 版本 | 项目属性 `<Version>` 是唯一来源；tag 必须等于 `v<Version>` 或 `<Version>`，且指向 HEAD |
-| 编译次数 | 每次运行只 restore / build 一次，测试与打包复用同一份 Release 输出 |
-| 发布 | 发布 job 只下载构建产物：不 checkout 源码、不 restore、不编译 |
-| 交付物 | 打包与校验在编译 job 内完成，产物作为 workflow artifact 传给发布 job |
-| 凭证 | NuGet Trusted Publishing（GitHub OIDC 换 1 小时临时 API Key），无长期密钥 |
+| Triggers | Push to the default branch or a PR targeting it → build + test; version tag push → build + test + pack + publish |
+| Not triggered | Other branches (including `dev`) and non-version tags |
+| Version | The `<Version>` project property is the single source of truth; the tag must equal `v<Version>` or `<Version>` and must point at HEAD |
+| Build count | Each run restores and builds exactly once; tests and packing reuse the same Release output |
+| Publishing | The publish job only downloads build artifacts: no source checkout, no restore, no compile |
+| Deliverables | Packing and verification happen inside the build job; the artifacts are handed to the publish job as workflow artifacts |
+| Credentials | NuGet Trusted Publishing (a GitHub OIDC exchange for a one-hour temporary API key); no long-lived secret |
 
-## 触发范围
+## Trigger scope
 
-| 事件 | 分支 / 引用 | 执行内容 |
+| Event | Branch / ref | What runs |
 | --- | --- | --- |
-| `push` | `master` | 编译 + 测试 → 打包 + 包内容校验（不发布） |
-| `pull_request` | 目标分支 `master` | 编译 + 测试（不打包） |
-| `push` | 版本 tag `v2.1.0` 或 `2.1.0` | 编译 + 测试 + 打包 + 发布 NuGet / GitHub Release |
-| `workflow_dispatch` | 手动 | 同 PR：编译 + 测试 |
-| 其他 | `dev`、`feature/**` 等 | 不触发任何任务 |
+| `push` | `master` | Build + test → pack + package content verification (no publish) |
+| `pull_request` | Target branch `master` | Build + test (no pack) |
+| `push` | Version tag `v2.2.1` or `2.2.1` | Build + test + pack + publish to NuGet / GitHub Release |
+| `workflow_dispatch` | Manual | Same as a PR: build + test |
+| Anything else | `dev`, `feature/**`, ... | Nothing runs |
 
-> 在 `master` push 上就打包并校验，是为了在打 tag 之前证明“可发布包”本身是好的；真正的发布只发生在版本 tag 上。
+> Packing and verifying on `master` pushes proves the shippable package is sound before a tag is
+> created; the actual publish only happens for a version tag.
 
-## Workflow 说明
+## Workflows
 
-### 1. build-and-test（构建、测试、打包）
+### 1. build-and-test (build, test, pack)
 
-1. 检出代码（`fetch-depth: 0`，发布说明需要完整 tag 历史）
-2. 设置 .NET 8.0 / 9.0 / 10.0
-3. 恢复 NuGet 依赖（带包缓存）
-4. **解析版本并校验 tag**：读取 `common.props` 的 `<Version>`；tag 必须与之一致且指向 HEAD，否则在编译前失败
-5. 编译 `Locus.slnx`（Release，**本次运行唯一一次编译**）
-6. 运行 `net8.0` / `net9.0` / `net10.0` 全部测试（`--no-build` 复用上一步产物），收集覆盖率
-7. 上传测试结果（TRX）与覆盖率报告
-8. `master` / tag：打包 `Locus` 包（复用编译输出），一次 `pack` 同时产出 `.nupkg` 与 `.snupkg`（`common.props` 已启用 `IncludeSymbols` / `SymbolPackageFormat=snupkg`）
-9. `master` / tag：校验包内容——四个 TFM 的依赖组与 `Locus.dll`、符号包存在、包内无测试/覆盖率残留
-10. tag：生成 `RELEASE_NOTES.md`（上一个版本 tag 到当前 tag 的非 merge 提交、对比链接、安装命令）
-11. `master` / tag：上传 `nuget-packages` artifact（包 + 发布说明）
+1. Check out the code (`fetch-depth: 0`; release notes need the full tag history)
+2. Set up .NET 8.0 / 9.0 / 10.0
+3. Restore NuGet dependencies (with package caching)
+4. **Resolve and validate the version**: read `<Version>` from `common.props`; the tag must match it
+   and point at HEAD, otherwise the run fails before compiling
+5. Build `Locus.slnx` (Release; the **only compile of the run**)
+6. Run the full test suite on `net8.0` / `net9.0` / `net10.0` (`--no-build`, reusing the previous
+   step's output) and collect coverage
+7. Upload test results (TRX) and the coverage report
+8. On `master` / tags: pack the `Locus` package (reusing the build output); one `pack` produces both
+   `.nupkg` and `.snupkg` (`common.props` already enables `IncludeSymbols` and
+   `SymbolPackageFormat=snupkg`)
+9. On `master` / tags: verify package contents — dependency groups for all four TFMs, `Locus.dll`, the
+   symbol package, and no test or coverage leftovers inside the package
+10. On tags: generate `RELEASE_NOTES.md` (non-merge commits from the previous version tag to the
+    current one, a compare link, and the install command)
+11. On `master` / tags: upload the `nuget-packages` artifact (packages + release notes)
 
-### 2. publish（发布）
+### 2. publish
 
-只在 tag push 且 `build-and-test` 成功时运行，权限限定为 `contents: write` + `id-token: write`：
+Only runs on a tag push after `build-and-test` succeeds, with `contents: write` and `id-token: write`:
 
-1. 设置 .NET（仅用于 `dotnet nuget push`）
-2. 下载 `nuget-packages` artifact
-3. 通过 OIDC 换取临时 API Key
-4. 推送 `.nupkg`（同目录 `.snupkg` 自动一起推送）
-5. 用 `gh release create --verify-tag --notes-file` 创建 GitHub Release（含版本说明与包文件）；预发布版本自动标记 `--prerelease`
+1. Set up .NET (only for `dotnet nuget push`)
+2. Download the `nuget-packages` artifact
+3. Exchange OIDC for a temporary API key
+4. Push the `.nupkg` (a `.snupkg` in the same directory is pushed alongside it)
+5. Create the GitHub Release with `gh release create --verify-tag --notes-file` (version notes plus
+   package files); prerelease versions automatically get `--prerelease`
 
-## 配置步骤
+## Setup steps
 
-### 1. 配置 NuGet Trusted Publishing
+### 1. Configure NuGet Trusted Publishing
 
-发布使用 NuGet 的 Trusted Publishing，不再需要长期 API Key：
+Publishing uses NuGet Trusted Publishing, so no long-lived API key is needed:
 
-1. 登录 [NuGet.org](https://www.nuget.org/)
-2. 点击用户名 → **Trusted Publishing** → **Add new policy**
-3. 填写：
+1. Sign in to [NuGet.org](https://www.nuget.org/)
+2. Click your username → **Trusted Publishing** → **Add new policy**
+3. Fill in:
    - **Repository owner**: `cocosip`
    - **Repository**: `Locus`
-   - **Workflow file**: `ci-cd.yml`（只填文件名，不带 `.github/workflows/`）
-   - **Environment**: 留空（当前 workflow 未使用 GitHub Environment）
-4. 工作流中的 `NuGet/login@v1` 使用 `user: virtual`（nuget.org 的 profile 名，不是邮箱）
-5. 无需配置 `NUGET_API_KEY` secret
+   - **Workflow file**: `ci-cd.yml` (the file name only, without `.github/workflows/`)
+   - **Environment**: leave empty (the current workflow does not use a GitHub Environment)
+4. The `NuGet/login@v1` step in the workflow uses `user: virtual` (the nuget.org profile name, not an
+   email address)
+5. No `NUGET_API_KEY` secret is required
 
-参考：[NuGet Trusted Publishing - GitHub Actions](https://learn.microsoft.com/zh-cn/nuget/nuget-org/trusted-publishing#github-actions)
+Reference: [NuGet Trusted Publishing - GitHub Actions](https://learn.microsoft.com/en-us/nuget/nuget-org/trusted-publishing#github-actions)
 
-### 2. 更新项目元数据
+### 2. Update project metadata
 
-编辑根目录的 `common.props` 文件，更新以下信息：
+Edit `common.props` in the repository root and update the following:
 
 ```xml
 <Authors>Your Name or Organization</Authors>
 <Company>Your Company</Company>
 <PackageProjectUrl>https://github.com/yourusername/Locus</PackageProjectUrl>
 <RepositoryUrl>https://github.com/yourusername/Locus</RepositoryUrl>
-<Version>2.1.0</Version>
+<Version>2.2.1</Version>
 ```
 
-### 3. 配置分支保护 (可选但推荐)
+### 3. Configure branch protection (optional but recommended)
 
-1. 进入 Settings → Branches
-2. 为 `master` 添加规则
-3. 启用：
+1. Go to Settings → Branches
+2. Add a rule for `master`
+3. Enable:
    - Require status checks to pass before merging
    - Require branches to be up to date before merging
-   - 选择 **Build and Test** 作为必需检查
+   - Select **Build and Test** as a required check
 
-## 发布新版本
+## Releasing a new version
 
-1. **更新版本号**：修改 `common.props` 的 `<Version>`（例如 `2.2.0`），提交并推送到 `master`
-2. **等待 `master` 的构建与测试通过**（此时已打包并校验）
-3. **创建并推送同名 tag**：
+1. **Bump the version**: change `<Version>` in `common.props` (for example `2.2.1`), commit, and push
+   to `master`
+2. **Wait for the `master` build and tests to pass** (the package has already been packed and verified
+   at this point)
+3. **Create and push a matching tag**:
    ```bash
-   git tag v2.2.0
-   git push origin v2.2.0
+   git tag v2.2.1
+   git push origin v2.2.1
    ```
-   tag 与 `common.props` 不一致、或 tag 不指向 HEAD 时，流水线会在编译前直接失败。
-4. **自动化流程**：编译 + 测试 → 打包 → 发布 NuGet.org → 创建 GitHub Release
-5. **验证**：检查 Actions 运行状态、Releases 页面与 NuGet.org 包页面
+   If the tag does not match `common.props`, or does not point at HEAD, the pipeline fails before
+   compiling.
+4. **Automated flow**: build + test → pack → publish to NuGet.org → create the GitHub Release
+5. **Verify**: check the Actions run, the Releases page, and the package page on NuGet.org
 
-## 版本号规范
+## Versioning scheme
 
-- **MAJOR**：不兼容的 API 更改
-- **MINOR**：向后兼容的功能新增
-- **PATCH**：向后兼容的问题修复
+- **MAJOR**: incompatible API changes
+- **MINOR**: backward-compatible functionality
+- **PATCH**: backward-compatible bug fixes
 
-预发布版本（如 `v2.2.0-rc.1`）会创建 GitHub prerelease，并在 NuGet 上标记为预发布。
+Prerelease versions (such as `v2.2.1-rc.1`) create a GitHub prerelease and are marked as prerelease on
+NuGet.
 
-## 发布说明
+## Release notes
 
-发布说明在构建 job 中由 Git 历史生成并作为 artifact 传递：
+Release notes are generated in the build job from Git history and passed along as an artifact:
 
-- 非 merge 提交列表，格式 `- 短哈希 提交信息 (作者)`
-- 与上一个版本 tag 的对比链接
-- `dotnet add package Locus --version <版本>` 安装命令
+- A list of non-merge commits formatted as `- short-hash commit message (author)`
+- A compare link against the previous version tag
+- The `dotnet add package Locus --version <version>` install command
 
-因此建议使用约定式提交信息，例如 `feat: add directory quota management`。
+Conventional commit messages are therefore recommended, for example `feat: add directory quota management`.
 
-## 故障排查
+## Troubleshooting
 
-### 测试失败
-- 在本地运行 `dotnet test Locus.slnx` 重现问题
-- 修复后推送到 `master`（或 PR 到 `master`）自动重跑
+### Tests fail
+- Reproduce locally with `dotnet test Locus.slnx`
+- After fixing, push to `master` (or open a PR against `master`) to re-run automatically
 
-### 打包失败
-- 检查 `common.props` 与各 `csproj` 的包元数据
-- 确认 tag 与 `<Version>` 一致
-- 注意：本包的 `pack` 刻意不加 `--no-build`——自定义 target 把 4 个子程序集嵌入包内，项目引用场景下 SDK 会以 `NETSDK1085` 拒绝 `NoBuild=true`；而 `--no-build -p:BuildProjectReferences=false` 虽能通过，却会静默丢掉子程序集的 `.xml`/`.pdb`。增量检查约 3 秒，不会重新编译。
+### Packing fails
+- Check the package metadata in `common.props` and each `csproj`
+- Confirm the tag matches `<Version>`
+- Note: this package's `pack` deliberately does not use `--no-build` — a custom target embeds four
+  sub-assemblies into the package, and the SDK rejects `NoBuild=true` with `NETSDK1085` in
+  project-reference scenarios. `--no-build -p:BuildProjectReferences=false` does pass, but silently
+  drops the sub-assemblies' `.xml`/`.pdb`. The incremental check takes about 3 seconds and does not
+  recompile.
 
-### 发布到 NuGet 失败
-- 确认 nuget.org 的 Trusted Publishing 策略为 `cocosip` / `Locus` / `ci-cd.yml`
-- 确认 publish job 有 `id-token: write`
-- 版本已存在时 `--skip-duplicate` 会跳过；需要新版本请更新 tag
+### Publishing to NuGet fails
+- Confirm the nuget.org Trusted Publishing policy is `cocosip` / `Locus` / `ci-cd.yml`
+- Confirm the publish job has `id-token: write`
+- If the version already exists, `--skip-duplicate` skips it; publish a new version by updating the tag
 
-### GitHub Release 创建失败
-- 确认 `contents: write` 权限
-- 确认 tag 已推送且未被其他 Release 占用
+### Creating the GitHub Release fails
+- Confirm the `contents: write` permission
+- Confirm the tag has been pushed and is not already used by another Release
 
-## 相关链接
+## Related links
 
-- [GitHub Actions 文档](https://docs.github.com/en/actions)
-- [NuGet 打包文档](https://docs.microsoft.com/en-us/nuget/create-packages/)
-- [语义化版本规范](https://semver.org/)
+- [GitHub Actions documentation](https://docs.github.com/en/actions)
+- [NuGet packaging documentation](https://docs.microsoft.com/en-us/nuget/create-packages/)
+- [Semantic Versioning specification](https://semver.org/)

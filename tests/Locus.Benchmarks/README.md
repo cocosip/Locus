@@ -1,193 +1,193 @@
-# Locus 性能基准测试
+# Locus performance benchmarks
 
-本项目使用 [BenchmarkDotNet](https://benchmarkdotnet.org/) 进行性能基准测试。
+This project uses [BenchmarkDotNet](https://benchmarkdotnet.org/) for performance benchmarking.
 
-## 运行基准测试
+## Running the benchmarks
 
-### 运行所有基准测试
+### Running all benchmarks
 
-从仓库根目录运行：
+Run from the repository root:
 
 ```bash
 dotnet run -c Release --project tests/Locus.Benchmarks
 ```
 
-### 运行特定的基准测试类
+### Running a specific benchmark class
 
 ```bash
-# 元数据仓库基准测试
+# Metadata repository benchmarks
 dotnet run -c Release --project tests/Locus.Benchmarks --filter "Locus.Benchmarks.MetadataRepositoryBenchmarks*"
 
-# 并发操作基准测试
+# Concurrent operations benchmarks
 dotnet run -c Release --project tests/Locus.Benchmarks --filter "Locus.Benchmarks.ConcurrentOperationsBenchmarks*"
 
-# 目录配额基准测试
+# Directory quota benchmarks
 dotnet run -c Release --project tests/Locus.Benchmarks --filter "Locus.Benchmarks.DirectoryQuotaBenchmarks*"
 
-# 租户管理基准测试
+# Tenant management benchmarks
 dotnet run -c Release --project tests/Locus.Benchmarks --filter "Locus.Benchmarks.TenantManagerBenchmarks*"
 
-# StoragePool 写入吞吐量基准测试
+# StoragePool write throughput benchmarks
 dotnet run -c Release --project tests/Locus.Benchmarks --filter "Locus.Benchmarks.StoragePoolWriteThroughputBenchmarks*"
 
-# StoragePool 并发写入基准测试
+# StoragePool concurrent write benchmarks
 dotnet run -c Release --project tests/Locus.Benchmarks --filter "Locus.Benchmarks.StoragePoolConcurrencyBenchmarks*"
 
-# Volume 健康检查基准测试
+# Volume health check benchmarks
 dotnet run -c Release --project tests/Locus.Benchmarks --filter "Locus.Benchmarks.VolumeHealthCheckBenchmarks*"
 
-# 待处理文件分配锁竞争（第7点）基准测试
+# Pending file allocation lock contention (point 7) benchmarks
 dotnet run -c Release --project tests/Locus.Benchmarks --filter "Locus.Benchmarks.PendingAllocationContentionBenchmarks*"
 
-# 第5/6点基准测试（脏键刷盘 + known-dir 裁剪）
+# Point 5/6 benchmarks (dirty-key flush + known-dir trim)
 dotnet run -c Release --project tests/Locus.Benchmarks --filter "Locus.Benchmarks.DirectoryQuotaDirtyFlushBenchmarks*"
 dotnet run -c Release --project tests/Locus.Benchmarks --filter "Locus.Benchmarks.KnownDirectoryTrimBenchmarks*"
 
-# 第1~4点基准测试（FileWatcher 主路径）
+# Point 1-4 benchmarks (FileWatcher main path)
 dotnet run -c Release --project tests/Locus.Benchmarks --filter "Locus.Benchmarks.FileWatcherLargeDirectoryBenchmarks*"
 dotnet run -c Release --project tests/Locus.Benchmarks --filter "Locus.Benchmarks.FileWatcherConfigurationDispatchBenchmarks*"
 dotnet run -c Release --project tests/Locus.Benchmarks --filter "Locus.Benchmarks.FileWatcherMultiTenantStatusBenchmarks*"
 dotnet run -c Release --project tests/Locus.Benchmarks --filter "Locus.Benchmarks.FileWatcherPrunePressureBenchmarks*"
 
-# Metadata 冷启动内存验证（SQLite 冷状态不进内存）
+# Metadata cold-start memory validation (SQLite cold state never enters memory)
 dotnet run -c Release --project tests/Locus.Benchmarks -- metadata-cold-start-memory --cold 900000 --hot 100 --cold-query-limit 100
 
-# 生成第5/6点参数矩阵对比面板（会自动跑基准并输出 Markdown）
+# Generate the point 5/6 parameter matrix comparison panel (runs the benchmarks and emits Markdown)
 pwsh ./tests/Locus.Benchmarks/build-phase56-matrix-panel.ps1
 
-# 生成第1~4点基准对比面板（会自动跑基准并输出 Markdown）
+# Generate the point 1-4 benchmark comparison panel (runs the benchmarks and emits Markdown)
 pwsh ./tests/Locus.Benchmarks/build-phase14-benchmark-panel.ps1
 ```
 
-> **注意**: BenchmarkDotNet 过滤器使用全限定名 `namespace.typeName.methodName`，不支持 `|` OR 语法。每次只能过滤一个类。
+> **Note**: BenchmarkDotNet filters use the fully qualified name `namespace.typeName.methodName` and do not support `|` OR syntax. Only one class can be filtered at a time.
 
-### 运行特定的基准测试方法
+### Running a specific benchmark method
 
 ```bash
-# 只运行并发写入测试
+# Run only the concurrent write tests
 dotnet run -c Release --project tests/Locus.Benchmarks --filter "*ConcurrentWrites*"
 
-# 只运行元数据添加测试
+# Run only the metadata add tests
 dotnet run -c Release --project tests/Locus.Benchmarks --filter "*AddOrUpdateAsync_Single*"
 ```
 
-## 基准测试类说明
+## Benchmark classes
 
 ### 1. MetadataRepositoryBenchmarks
-测试文件元数据仓库的性能（Write-Behind + `_pendingKeys` 索引架构）:
-- **AddOrUpdate single file metadata**: 单个文件元数据的添加/更新性能（内存优先，O(1)）
-- **Get file metadata (cache hit)**: 缓存命中时的元数据查询性能（纯 ConcurrentDictionary 查找）
-- **Get non-existent file (returns null)**: 查询不存在的 key 的性能（无 LiteDB fallback，直接返回 null）
-- **Batch insert 100 files**: 批量插入100个文件的性能
-- **Get next pending file (100-file pool, stable state)**: 从固定100文件池中获取下一个待处理文件（`_pendingKeys` O(n_pending) 扫描）
+Measures the performance of the file metadata repository (Write-Behind + `_pendingKeys` index architecture):
+- **AddOrUpdate single file metadata**: add/update performance for a single file's metadata (memory first, O(1))
+- **Get file metadata (cache hit)**: metadata lookup latency on a cache hit (pure ConcurrentDictionary lookup)
+- **Get non-existent file (returns null)**: latency for querying a non-existent key (no LiteDB fallback, returns null directly)
+- **Batch insert 100 files**: performance of batch inserting 100 files
+- **Get next pending file (100-file pool, stable state)**: getting the next pending file from a fixed 100-file pool (`_pendingKeys` O(n_pending) scan)
 
 ### 2. DirectoryQuotaBenchmarks
-测试目录配额管理的性能:
-- **Check can add file (no limit)**: 无配额限制时检查是否可添加文件
-- **Check can add file (with limit)**: 有配额限制时检查是否可添加文件
-- **Increment file count**: 原子递增文件计数
-- **Decrement file count**: 原子递减文件计数
-- **Set directory limit**: 设置目录限制
-- **Get file count**: 获取文件计数
+Measures directory quota management performance:
+- **Check can add file (no limit)**: checking whether a file can be added when no quota limit applies
+- **Check can add file (with limit)**: checking whether a file can be added when a quota limit applies
+- **Increment file count**: atomic increment of the file count
+- **Decrement file count**: atomic decrement of the file count
+- **Set directory limit**: setting a directory limit
+- **Get file count**: reading the file count
 
 ### 3. TenantManagerBenchmarks
-测试租户管理的性能:
-- **Create tenant**: 创建租户的性能
-- **Get tenant (cache hit)**: 缓存命中时获取租户
-- **Get tenant (cache miss)**: 缓存未命中时获取租户
-- **Get tenant with auto-create**: 自动创建租户的性能
-- **Check tenant enabled**: 检查租户是否启用
-- **Enable tenant**: 启用租户
-- **Disable tenant**: 禁用租户
+Measures tenant management performance:
+- **Create tenant**: performance of creating a tenant
+- **Get tenant (cache hit)**: getting a tenant on a cache hit
+- **Get tenant (cache miss)**: getting a tenant on a cache miss
+- **Get tenant with auto-create**: performance of auto-creating a tenant
+- **Check tenant enabled**: checking whether a tenant is enabled
+- **Enable tenant**: enabling a tenant
+- **Disable tenant**: disabling a tenant
 
 ### 4. ConcurrentOperationsBenchmarks
-测试通过 `StoragePool` 的并发端到端场景:
-- **10/50/100 concurrent writes**: 10/50/100个并发写入操作
-- **10 concurrent reads (pure read)**: 仅并发读取预置文件（不含预写成本）
-- **10 concurrent reads (write+read)**: 每次基准先写入再并发读取（端到端准备+读取）
-- **Mixed read/write operations**: 混合读写操作 (10写+10读)
+Measures concurrent end-to-end scenarios through `StoragePool`:
+- **10/50/100 concurrent writes**: 10/50/100 concurrent write operations
+- **10 concurrent reads (pure read)**: concurrent reads only over pre-seeded files (no pre-write cost)
+- **10 concurrent reads (write+read)**: each benchmark writes first and then reads concurrently (end-to-end prepare + read)
+- **Mixed read/write operations**: mixed read/write operations (10 writes + 10 reads)
 
 ### 5. VolumeHealthCheckBenchmarks
-测试 Volume 健康检查与磁盘空间查询（TTL 缓存路径）:
-- **IsHealthy**: 缓存命中时的健康检查延迟
-- **AvailableSpace**: 缓存命中时的可用空间查询延迟
-- **TotalCapacity**: 缓存命中时的总容量查询延迟
+Measures Volume health checks and disk space queries (TTL cache path):
+- **IsHealthy**: health check latency on a cache hit
+- **AvailableSpace**: available space query latency on a cache hit
+- **TotalCapacity**: total capacity query latency on a cache hit
 
 ### 6. StoragePoolWriteThroughputBenchmarks
-测试 `StoragePool.WriteFileAsync` 端到端单线程写入吞吐量:
-- **Single-threaded write (100 KB)**: 100 KB 文件顺序写入
-- **Single-threaded write (1 MB)**: 1 MB 文件顺序写入
-- **Single-threaded write (10 MB)**: 10 MB 文件顺序写入
+Measures `StoragePool.WriteFileAsync` end-to-end single-threaded write throughput:
+- **Single-threaded write (100 KB)**: sequential writes of 100 KB files
+- **Single-threaded write (1 MB)**: sequential writes of 1 MB files
+- **Single-threaded write (10 MB)**: sequential writes of 10 MB files
 
 ### 7. StoragePoolConcurrencyBenchmarks
-测试 `StoragePool.WriteFileAsync` 并发写入扩展性:
-- **1 writer (baseline)**: 单线程 baseline
-- **10 concurrent writers**: 10 线程并发写入
-- **50 concurrent writers**: 50 线程并发写入
-- **100 concurrent writers**: 100 线程并发写入
+Measures `StoragePool.WriteFileAsync` concurrent write scaling:
+- **1 writer (baseline)**: single-threaded baseline
+- **10 concurrent writers**: 10 threads writing concurrently
+- **50 concurrent writers**: 50 threads writing concurrently
+- **100 concurrent writers**: 100 threads writing concurrently
 
 ### 8. PendingAllocationContentionBenchmarks
-测试 `MetadataRepository` 在单租户高并发下的待处理文件分配竞争:
-- **pending allocation contention (single-file API)**: 并发 `GetNextPendingFileAsync` + 回填 Pending
-- **pending allocation contention (batch API)**: 并发 `GetNextPendingBatchAsync` + 回填 Pending
+Measures `MetadataRepository` pending-file allocation contention under high single-tenant concurrency:
+- **pending allocation contention (single-file API)**: concurrent `GetNextPendingFileAsync` + backfilling Pending
+- **pending allocation contention (batch API)**: concurrent `GetNextPendingBatchAsync` + backfilling Pending
 
 ### 9. DirectoryQuotaDirtyFlushBenchmarks
-测试 `DirectoryQuotaRepository` 在大目录总量下的“脏键索引”刷盘路径:
-- **directory quota flush (indexed sparse dirty set)**: 仅刷脏目录的后台 flush
-- 参数矩阵：`TotalDirectories = [20000, 100000]` × `DirtyDirectories = [32, 128, 512]`
+Measures the "dirty-key index" flush path of `DirectoryQuotaRepository` with large directory totals:
+- **directory quota flush (indexed sparse dirty set)**: background flush that only flushes dirty directories
+- Parameter matrix: `TotalDirectories = [20000, 100000]` × `DirtyDirectories = [32, 128, 512]`
 
 ### 10. KnownDirectoryTrimBenchmarks
-测试 `LocalFileSystemVolume` known-directory 缓存在高 churn 下的裁剪路径:
-- **known-directory cache trim under churn**: 高频新增目录触发缓存裁剪
-- 参数矩阵：`CacheMaxEntries = [256, 512, 2048]` × `DirectoryAddsPerOperation = [2048, 4096, 8192]`
+Measures the trim path of the `LocalFileSystemVolume` known-directory cache under high churn:
+- **known-directory cache trim under churn**: high-frequency directory additions triggering cache trims
+- Parameter matrix: `CacheMaxEntries = [256, 512, 2048]` × `DirectoryAddsPerOperation = [2048, 4096, 8192]`
 
-### 11. Phase56 Matrix Panel（对比面板）
-用于把第5/6点矩阵结果汇总成一个可对比的 Markdown 面板：
-- 输出文件：`BenchmarkDotNet.Artifacts/results/Locus.Benchmarks.Phase56-Matrix-Panel.md`
-- 源数据：`Locus.Benchmarks.DirectoryQuotaDirtyFlushBenchmarks-report.csv` + `Locus.Benchmarks.KnownDirectoryTrimBenchmarks-report.csv`
-- 明细表包含 `RatioVsBaseline`（相对基线倍率，x）
+### 11. Phase56 Matrix Panel (comparison panel)
+Aggregates the point 5/6 matrix results into one comparable Markdown panel:
+- Output file: `BenchmarkDotNet.Artifacts/results/Locus.Benchmarks.Phase56-Matrix-Panel.md`
+- Source data: `Locus.Benchmarks.DirectoryQuotaDirtyFlushBenchmarks-report.csv` + `Locus.Benchmarks.KnownDirectoryTrimBenchmarks-report.csv`
+- The detail table includes `RatioVsBaseline` (ratio versus baseline, x)
 
 ### 12. FileWatcherLargeDirectoryBenchmarks
-测试第1点（流式扫描 + 小队列）在大目录下的扫描性能:
-- **point1 large-directory streamed scan**: 单租户大目录扫描与导入
-- 参数矩阵：`FileCount = [2000, 10000]` × `MaxConcurrentImports = [1, 8]`
+Measures point 1 (streamed scan + small queue) scan performance on a large directory:
+- **point1 large-directory streamed scan**: single-tenant large-directory scan and import
+- Parameter matrix: `FileCount = [2000, 10000]` × `MaxConcurrentImports = [1, 8]`
 
 ### 13. FileWatcherConfigurationDispatchBenchmarks
-测试第2点（按配置对象扫描）调度路径:
-- **point2 scan dispatch by watcher id (forced config load)**: 强制按 watcherId 重载配置
-- **point2 scan dispatch by configuration snapshot**: 直接按配置对象扫描
+Measures the point 2 (scan by configuration object) dispatch path:
+- **point2 scan dispatch by watcher id (forced config load)**: force a configuration reload by watcherId
+- **point2 scan dispatch by configuration snapshot**: scan directly by configuration object
 
 ### 14. FileWatcherMultiTenantStatusBenchmarks
-测试第3点（复用 GetTenantAsync 状态）在多租户扫描下的表现:
+Measures how point 3 (reusing GetTenantAsync status) behaves under multi-tenant scans:
 - **point3 multi-tenant scan with status reuse**
-- 参数矩阵：`TenantDirectoryCount = [40, 160]` × `DisabledRatioPercent = [0, 50]`
+- Parameter matrix: `TenantDirectoryCount = [40, 160]` × `DisabledRatioPercent = [0, 50]`
 
 ### 15. FileWatcherPrunePressureBenchmarks
-测试第4点（prune 脱离热路径）在历史压力下的扫描表现:
+Measures how point 4 (prune off the hot path) behaves under history pressure:
 - **point4 scan under imported-history prune pressure**
-- 参数矩阵：`ExistingImportedEntries = [60000, 120000]` × `NewFiles = [256, 1024]`
+- Parameter matrix: `ExistingImportedEntries = [60000, 120000]` × `NewFiles = [256, 1024]`
 
-### 16. Phase14 Benchmark Panel（对比面板）
-用于把第1~4点基准结果汇总成一个可对比的 Markdown 面板：
-- 输出文件：`BenchmarkDotNet.Artifacts/results/Locus.Benchmarks.Phase14-Benchmark-Panel.md`
-- 明细表包含 `RatioVsBaseline`（相对基线倍率，x）
+### 16. Phase14 Benchmark Panel (comparison panel)
+Aggregates the point 1-4 benchmark results into one comparable Markdown panel:
+- Output file: `BenchmarkDotNet.Artifacts/results/Locus.Benchmarks.Phase14-Benchmark-Panel.md`
+- The detail table includes `RatioVsBaseline` (ratio versus baseline, x)
 
-## 性能指标说明
+## Metric reference
 
-BenchmarkDotNet 会输出以下关键指标:
+BenchmarkDotNet reports the following key metrics:
 
-- **Mean**: 平均执行时间
-- **Error**: 误差范围 (99.9% 置信区间的一半)
-- **StdDev**: 标准差
-- **Median**: 中位数执行时间
-- **Gen0/Gen1/Gen2**: GC 回收次数 (每1000次操作)
-- **Allocated**: 每次操作分配的内存
+- **Mean**: average execution time
+- **Error**: error margin (half of the 99.9% confidence interval)
+- **StdDev**: standard deviation
+- **Median**: median execution time
+- **Gen0/Gen1/Gen2**: GC collection counts (per 1000 operations)
+- **Allocated**: memory allocated per operation
 
-## 实际基准测试结果
+## Actual benchmark results
 
-> 测试环境: Intel Core i5-9400 CPU 2.90GHz (Coffee Lake), 6 cores, .NET 10.0.0, Windows 11 24H2
+> Test environment: Intel Core i5-9400 CPU 2.90GHz (Coffee Lake), 6 cores, .NET 10.0.0, Windows 11 24H2
 
-### StoragePool 写入吞吐量（单线程）
+### StoragePool write throughput (single-threaded)
 
 | FileSize | Mean | StdDev | Allocated |
 |----------|------|--------|-----------|
@@ -195,7 +195,7 @@ BenchmarkDotNet 会输出以下关键指标:
 | 1 MB | 1.296 ms | 0.023 ms | 7.34 KB |
 | 10 MB | 4.736 ms | 0.400 ms | 12.55 KB |
 
-### StoragePool 并发写入扩展性（1 MB/文件，iterationCount=10）
+### StoragePool concurrent write scaling (1 MB/file, iterationCount=10)
 
 | Concurrency | Mean | StdDev | Allocated |
 |-------------|------|--------|-----------|
@@ -204,7 +204,7 @@ BenchmarkDotNet 会输出以下关键指标:
 | 50 concurrent writers | 113.463 ms | 10.608 ms | 701.02 KB |
 | 100 concurrent writers | 228.952 ms | 11.859 ms | 1163.76 KB |
 
-### 端到端并发场景（iterationCount=10）
+### End-to-end concurrency scenarios (iterationCount=10)
 
 | Method | threadCount | Mean | StdDev | Allocated |
 |--------|-------------|------|--------|-----------|
@@ -214,9 +214,9 @@ BenchmarkDotNet 会输出以下关键指标:
 | Concurrent writes | 50 | 14.249 ms | 1.270 ms | 1644.43 KB |
 | Concurrent writes | 100 | 25.319 ms | 1.970 ms | 2781.31 KB |
 
-> `ConcurrentReads_PureRead` 已新增，用于单独测量纯读取延迟；请运行最新基准获取独立数值。
+> `ConcurrentReads_PureRead` was added to measure pure read latency on its own; run the latest benchmarks to get separate numbers.
 
-### 目录配额操作（Lock-Free CAS）
+### Directory quota operations (lock-free CAS)
 
 | Method | Mean | StdDev | Allocated |
 |--------|------|--------|-----------|
@@ -227,7 +227,7 @@ BenchmarkDotNet 会输出以下关键指标:
 | Set directory limit | 2.916 ms | 11.215 μs | 142.2 KB |
 | Get file count | 145.41 ns | 0.194 ns | 232 B |
 
-### Volume 健康检查（30s TTL 缓存）
+### Volume health checks (30s TTL cache)
 
 | Method | Mean | StdDev | Allocated |
 |--------|------|--------|-----------|
@@ -235,7 +235,7 @@ BenchmarkDotNet 会输出以下关键指标:
 | AvailableSpace (cached) | 22.33 ns | 0.029 ns | 0 B |
 | TotalCapacity (cached) | 22.32 ns | 0.022 ns | 0 B |
 
-### 元数据操作（Write-Behind + `_pendingKeys` 索引）
+### Metadata operations (Write-Behind + `_pendingKeys` index)
 
 | Method | Mean | StdDev | Allocated |
 |--------|------|--------|-----------|
@@ -245,7 +245,7 @@ BenchmarkDotNet 会输出以下关键指标:
 | Batch insert 100 files | 237.9 μs | 17.73 μs | 63.4 KB |
 | Get next pending file (100-file pool) | 2.975 μs | 316.1 ns | 1.4 KB |
 
-### 租户管理（5分钟缓存）
+### Tenant management (5-minute cache)
 
 | Method | Mean | StdDev | Allocated |
 |--------|------|--------|-----------|
@@ -257,71 +257,71 @@ BenchmarkDotNet 会输出以下关键指标:
 | Enable tenant | 3.060 ms | 1.267 ms | 21.1 KB |
 | Disable tenant | 1.864 ms | 274.2 μs | 14.3 KB |
 
-### 关键结论
+### Key takeaways
 
-- ⚡ **目录配额 CAS 无锁**: 94.80 ns 每次计数递增（vs 旧版 SemaphoreSlim + LiteDB 同步写入 ~200 μs，提升约 **2000x**）
-- ⚡ **Volume 健康/空间缓存**: 17–22 ns，消除每次写入的额外磁盘 I/O（旧版每次写入触发临时文件创建+删除）
-- ⚡ **元数据缓存命中**: 40.91 ns（纯 ConcurrentDictionary 查找，旧测量值 317.7 ns 因错误地把 AddOrUpdateAsync 计入测量范围而虚高）
-- ⚡ **元数据 Write-Behind**: 1.878 μs 每文件（内存优先，LiteDB 后台异步落盘）
-- ⚡ **`_pendingKeys` 索引**: GetNextPendingFileAsync 从 O(n_active) 全量扫描降为 O(n_pending) 线性扫描，旧测量值 5.886 ms 因状态累积严重失真，实际为 2.975 μs（100 文件池）
-- ⚡ **租户缓存**: 82–90 ns（5分钟缓存，远低于旧版 JSON 文件读取 ~24 μs）
-- ✅ **100 KB 文件写入**: ~1.1 ms 端到端（配额检查 + 磁盘写入 + 元数据）
-- ✅ **100 并发写入（1 MB/文件）**: 229 ms，StdDev 5.2%（iterationCount=10，统计更可靠）
+- ⚡ **Directory quota CAS lock-free**: 94.80 ns per count increment (vs. the old SemaphoreSlim + LiteDB synchronous write at ~200 μs, roughly **2000x** faster)
+- ⚡ **Volume health/space caching**: 17–22 ns, eliminating the extra disk I/O on every write (the old version created and deleted a temp file on every write)
+- ⚡ **Metadata cache hit**: 40.91 ns (pure ConcurrentDictionary lookup; the old 317.7 ns measurement was inflated because AddOrUpdateAsync was mistakenly included in the measured scope)
+- ⚡ **Metadata Write-Behind**: 1.878 μs per file (memory first, LiteDB persisted asynchronously in the background)
+- ⚡ **`_pendingKeys` index**: GetNextPendingFileAsync drops from an O(n_active) full scan to an O(n_pending) linear scan; the old 5.886 ms measurement was badly distorted by accumulated state — the real value is 2.975 μs (100-file pool)
+- ⚡ **Tenant cache**: 82–90 ns (5-minute cache, far below the old JSON file read at ~24 μs)
+- ✅ **100 KB file write**: ~1.1 ms end to end (quota check + disk write + metadata)
+- ✅ **100 concurrent writes (1 MB/file)**: 229 ms, StdDev 5.2% (iterationCount=10, more reliable statistics)
 
-> **注意**: 并发写入 StdDev 受系统调度抖动影响。实际性能取决于硬件配置（CPU、磁盘类型: HDD vs SSD）。
-> `ConcurrentOperationsBenchmarks` 的 "10 concurrent reads" StdDev 较大（4.9 ms），
-> 原因是读取场景涉及磁盘 I/O，受操作系统缓存和调度影响较大；绝对误差仍在可接受范围。
+> **Note**: Concurrent write StdDev is affected by system scheduling jitter. Actual performance depends on the hardware configuration (CPU, disk type: HDD vs SSD).
+> The "10 concurrent reads" StdDev in `ConcurrentOperationsBenchmarks` is relatively large (4.9 ms)
+> because read scenarios involve disk I/O and are heavily influenced by OS caching and scheduling; the absolute error is still within an acceptable range.
 
-## 优化建议
+## Optimization recommendations
 
-根据基准测试结果，如遇到性能问题可考虑以下方向:
+Based on the benchmark results, consider the following directions if you run into performance problems:
 
-1. **如果元数据查询慢**（cache hit > 100 ns，或 GetNextPendingFileAsync > 10 μs）:
-   - 检查 `_pendingKeys` 索引是否正常工作（应只扫描 Pending 文件，而非全量 active 文件）
-   - 如果 active 文件数量巨大（>10 万），考虑加快清理服务运行频率，及时清理 PermanentlyFailed 文件
-   - 检查是否有大量 Completed 文件未及时清理，导致 LiteDB 数据库过大
+1. **If metadata queries are slow** (cache hit > 100 ns, or GetNextPendingFileAsync > 10 μs):
+   - Check that the `_pendingKeys` index is working correctly (it should scan only Pending files, not all active files)
+   - If the number of active files is huge (>100k), consider running the cleanup service more frequently so PermanentlyFailed files are purged in time
+   - Check whether many Completed files are not cleaned up in time, making the LiteDB database too large
 
-2. **如果并发写入慢**（> 250 ms / 100 写入）:
-   - 首要检查磁盘 I/O 吞吐量（100 KB 文件顺序写入 < 1.1 ms 是正常水平）
-   - 考虑挂载多个存储 Volume 以分散 I/O 压力
-   - 考虑使用 SSD 存储
+2. **If concurrent writes are slow** (> 250 ms / 100 writes):
+   - First check disk I/O throughput (sequential 100 KB file writes of < 1.1 ms is a normal level)
+   - Consider mounting multiple storage Volumes to spread I/O pressure
+   - Consider using SSD storage
 
-3. **如果 Volume 健康/空间查询慢**（> 100 ns）:
-   - 检查 `LocalFileSystemVolume` 的 TTL 缓存是否生效（默认 30 秒）
-   - 如果每次都触发文件写删测试，说明缓存失效过快
+3. **If Volume health/space queries are slow** (> 100 ns):
+   - Check that the `LocalFileSystemVolume` TTL cache is in effect (30 seconds by default)
+   - If a file write/delete test is triggered every time, the cache is expiring too fast
 
-4. **如果配额检查慢**（> 200 ns）:
-   - 检查 `AtomicQuotaState` 是否被正确初始化（GlobalSetup 应预热热路径）
-   - 如果每次都需要创建新路径，会触发 Write-Behind flush
+4. **If quota checks are slow** (> 200 ns):
+   - Check that `AtomicQuotaState` is initialized correctly (GlobalSetup should warm the hot path)
+   - If a new path has to be created every time, that triggers a Write-Behind flush
 
-5. **如果租户操作慢**（缓存命中 > 200 ns）:
-   - 增加租户缓存时间（默认 5 分钟）
-   - 检查是否频繁调用 `EnableTenantAsync`/`DisableTenantAsync` 导致缓存失效
+5. **If tenant operations are slow** (cache hit > 200 ns):
+   - Increase the tenant cache duration (5 minutes by default)
+   - Check whether `EnableTenantAsync`/`DisableTenantAsync` is called frequently, invalidating the cache
 
-## 持续集成
+## Continuous integration
 
-可以将基准测试集成到 CI 流程中，跟踪性能变化:
+Benchmarks can be integrated into your CI pipeline to track performance changes:
 
 ```bash
-# 生成 Markdown 格式的性能报告
+# Generate a Markdown performance report
 dotnet run -c Release --project tests/Locus.Benchmarks --exporters markdown
 
-# 生成 JSON + Markdown 格式报告
+# Generate JSON + Markdown reports
 dotnet run -c Release --project tests/Locus.Benchmarks --exporters json markdown
 
-# 导出结果到指定目录
+# Export results to the specified directory
 dotnet run -c Release --project tests/Locus.Benchmarks --exporters markdown --artifacts ./benchmark-results
 ```
 
-结果文件保存在 `BenchmarkDotNet.Artifacts/results/` 目录，文件名格式:
-- `Locus.Benchmarks.<ClassName>-report-github.md` — GitHub Flavored Markdown 表格
-- `Locus.Benchmarks.<ClassName>-report.csv` — CSV 格式（适合自动化比较）
-- `Locus.Benchmarks.<ClassName>-report.html` — HTML 可视化报告
+Result files are stored in the `BenchmarkDotNet.Artifacts/results/` directory, with the following file name formats:
+- `Locus.Benchmarks.<ClassName>-report-github.md` — GitHub Flavored Markdown tables
+- `Locus.Benchmarks.<ClassName>-report.csv` — CSV format (suited to automated comparison)
+- `Locus.Benchmarks.<ClassName>-report.html` — HTML visualization report
 
-## 相关文档
+## Related documentation
 
-- [BenchmarkDotNet 文档](https://benchmarkdotnet.org/)
-- [LiteDB 性能文档](https://www.litedb.org/docs/performance/)
+- [BenchmarkDotNet documentation](https://benchmarkdotnet.org/)
+- [LiteDB performance documentation](https://www.litedb.org/docs/performance/)
 
 ## P0-2 Peak Memory Validation (100k+ files)
 

@@ -1,171 +1,184 @@
-本文档说明 `QueueEventJournal` 在当前实现中的观测信号，包括 metrics、状态字段和日志事件，方便接入监控平台或排障时统一参考。
+This document describes the observability signals emitted by `QueueEventJournal` in the current
+implementation — metrics, state fields, and log events — so monitoring integrations and troubleshooting
+share a single reference.
 
-## 目标
+## Goals
 
-当前这套观测信号重点覆盖三类问题：
+The current signal set covers three problem classes:
 
 - journal sequence gap
 - corrupt journal tail
 - auto-repair / auto-recovery
 
-它们对应的目标分别是：
+They map to the following goals:
 
-- 可检测：出现 gap 或坏尾时，系统能留下明确状态和计数
-- 可告警：日志平台或指标平台可以据此触发告警
-- 可补偿：系统已经具备 orphan recovery 和坏尾自动截断能力
+- Detectable: when a gap or a corrupt tail appears, the system leaves an explicit state and counter behind
+- Alertable: a logging or metrics platform can trigger alerts from them
+- Compensable: the system already has orphan recovery and automatic corrupt-tail truncation
 
 ## Metrics
 
-当前模块通过 `System.Diagnostics.Metrics` 暴露一个 meter：
+The module exposes a single meter through `System.Diagnostics.Metrics`:
 
 - `Locus.Storage.QueueJournal`
 
-当前可用指标如下。
+The available instruments are listed below.
+
+Note: every instrument currently records without tags. The counters below describe what is counted and
+when; they are not labeled by journal `format` or by detection `stage`.
 
 ### Sequence Gap
 
 - `locus.queue_journal.sequence_gap.detected`
-  - 含义：projection 流程发现 sequence 不连续的次数
-  - 触发时机：`QueueEventProjectionService` 在回放 journal 时发现当前记录的 `SequenceNumber` 大于 `LastSequenceNumber + 1`
+  - Meaning: number of times the projection pipeline observed a non-contiguous sequence
+  - Emitted when: `QueueEventProjectionService` sees a record whose `SequenceNumber` is greater than `LastSequenceNumber + 1` while replaying the journal
 - `locus.queue_journal.sequence_gap.recovery_attempted`
-  - 含义：gap 发生后，触发 orphan recovery 的次数
-  - 触发时机：调用 `RecoverOrphanedFilesAsync` 之前
+  - Meaning: number of orphan recovery attempts triggered after a gap
+  - Emitted when: just before calling `RecoverOrphanedFilesAsync`
 - `locus.queue_journal.sequence_gap.recovery_failed`
-  - 含义：gap 发生后，自动 orphan recovery 失败的次数
-  - 触发时机：`RecoverOrphanedFilesAsync` 抛异常时
+  - Meaning: number of failed automatic orphan recoveries after a gap
+  - Emitted when: `RecoverOrphanedFilesAsync` throws
 
 ### Corrupt Tail
 
 - `locus.queue_journal.corrupt_tail.detected`
-  - 含义：检测到 journal 坏尾的次数
-  - 当前 tags：
-    - `format`: `JsonLines` 或 `BinaryV1`
-    - `stage`: 当前可能值为 `read`、`state_scan`
+  - Meaning: number of corrupt journal tails detected
+  - Emitted when: a read or a state scan encounters a corrupt tail
 - `locus.queue_journal.corrupt_tail.auto_repaired`
-  - 含义：坏尾被自动截断修复的次数
-  - 当前 tags：
-    - `format`: `JsonLines` 或 `BinaryV1`
+  - Meaning: number of corrupt tails that were automatically truncated and repaired
+  - Emitted when: the journal truncates and repairs a corrupt tail
 
 ### Append
 
 - `locus.queue_journal.append.failed`
-  - 含义：append 批次写入失败的记录数（包括 Async 模式下调用方不等待结果的写入）
-  - 触发时机：writer 写入或 flush 失败后，批次内请求被置为失败时
+  - Meaning: number of records whose append batch failed (including writes the caller does not await in `Async` mode)
+  - Emitted when: the writer fails to write or flush and the requests in that batch are marked failed
 
 ### Projection
 
 - `locus.queue_projection.record.failed`
-  - 含义：单条 journal 记录投影失败、留待后续周期重试的次数
-  - 触发时机：`QueueEventProjectionService` 捕获投影异常但未达到 `MaxProjectionAttemptsPerRecord` 时
+  - Meaning: number of single journal records whose projection failed and was left for a later retry cycle
+  - Emitted when: `QueueEventProjectionService` catches a projection error but has not reached `MaxProjectionAttemptsPerRecord`
 - `locus.queue_projection.record.quarantined`
-  - 含义：达到重试上限后被隔离（写入 dead-letter 文件）的记录数
-  - 触发时机：逐条重放仍失败的记录被隔离时
+  - Meaning: number of records quarantined to the dead-letter file after exhausting the retry budget
+  - Emitted when: a record still fails after record-by-record replay and is quarantined
 
 ## Projection Dead Letter
 
-当同一批记录连续失败达到 `MaxProjectionAttemptsPerRecord` 后，projector 会逐条重放该批次：
+Once a batch fails `MaxProjectionAttemptsPerRecord` times in a row, the projector replays that batch one
+record at a time:
 
-- 成功的记录继续投影并推进 cursor；
-- 仍失败的记录写入 `<QueueDirectory>/<tenant>/projection.deadletter.jsonl`（每行一个 JSON 对象，
-  包含 `writtenAtUtc`、`tenantId`、`recordOffset`、`nextOffset`、`eventType`、`fileKey`、`error`、`exceptionType`），
-  然后跳过该记录继续推进 cursor，避免单条毒记录阻塞整个租户的投影。
+- Records that succeed are projected and advance the cursor;
+- Records that still fail are written to `<QueueDirectory>/<tenant>/projection.deadletter.jsonl` (one JSON
+  object per line, containing `writtenAtUtc`, `tenantId`, `recordOffset`, `nextOffset`, `eventType`,
+  `fileKey`, `error`, `exceptionType`),
+  and the cursor advances past them so a single poison record cannot block the whole tenant's projection.
 
-隔离记录不会自动重放；修复数据后可依据 dead-letter 文件手工补偿，或删除文件后按需重建投影。
+Quarantined records are never replayed automatically; after fixing the data you can compensate manually
+from the dead-letter file, or delete the file and rebuild the projection as needed.
 
-投影失败时整批从批次起点重试，批次内已成功的记录会被重新执行。tenant/directory quota 计数在投影批次之外
-应用，因此 projector 在回滚批次时会把本批次已经落库的配额增量记入账本并逐条补偿（Accepted 回退增量，
-DeleteSucceeded/DeadLettered 回退减量），再重试或隔离，重试不会重复累加。
+When projection fails the whole batch is retried from the batch start, so records that already succeeded
+in that batch are executed again. Tenant and directory quota counts are applied outside the projection
+batch, so when the projector rolls a batch back it records the quota deltas already committed for that
+batch and compensates them one by one (Accepted rolls back the increment; DeleteSucceeded/DeadLettered
+roll back the decrement) before retrying or quarantining, so retries never double-count.
 
-已知限制：quota 库与 metadata 库是两个 SQLite 文件，无法原子提交。如果在“配额已写入、metadata 批次尚未
-flush”之间进程崩溃，配额计数仍可能与 metadata 不一致；此时可用
-`IStorageCleanupService.ReconcileQuotaCountsAsync` 按 metadata 重算校正。要彻底消除该窗口需要把配额应用
-纳入投影批次（跨库事务），属于后续设计调整。
+Known limitation: the quota database and the metadata database are two separate SQLite files and cannot
+commit atomically. If the process crashes between "quota written" and "metadata batch not yet flushed",
+quota counts can still disagree with metadata; in that case use
+`IStorageCleanupService.ReconcileQuotaCountsAsync` to recompute them from metadata. Eliminating that
+window entirely would require folding quota application into the projection batch (a cross-database
+transaction) and is a separate design change.
 
-## 维护态状态字段
+## Maintenance state fields
 
-除了 metrics，维护态查询 `QueueProjectionTenantState` 也会暴露最近一次 gap / 坏尾诊断结果。
+Besides metrics, the maintenance query `QueueProjectionTenantState` also exposes the most recent gap and
+corrupt-tail diagnostics.
 
-### Gap 相关
+### Gap-related
 
 - `GapDetected`
-  - 是否检测到过 sequence gap
+  - Whether a sequence gap has ever been detected
 - `LastGapDetectedAtUtc`
-  - 最近一次 gap 检测时间
+  - When the most recent gap was detected
 - `GapExpectedSequenceNumber`
-  - 最近一次 gap 中“期望看到的 sequence”
+  - The sequence the system "expected to see" in the most recent gap
 - `GapObservedSequenceNumber`
-  - 最近一次 gap 中“实际读到的 sequence”
+  - The sequence actually read in the most recent gap
 
-### Journal 健康相关
+### Journal health
 
 - `JournalFormat`
-  - 当前租户 journal 实际使用的格式
-  - 注意：这里反映的是“检测到并实际使用的格式”，不只是配置默认值
+  - The format the tenant's journal is actually using
+  - Note: this reflects the format that was detected and actually used, not just the configured default
 - `JournalCorruptTailDetected`
-  - 是否检测到过坏尾
+  - Whether a corrupt tail has ever been detected
 - `LastJournalCorruptTailDetectedAtUtc`
-  - 最近一次坏尾检测时间
+  - When the most recent corrupt tail was detected
 - `LastJournalCorruptTailOffset`
-  - 最近一次坏尾起始的逻辑 offset
+  - The logical offset where the most recent corrupt tail starts
 - `JournalAutoRepairCount`
-  - 当前租户 journal 自动修复次数
+  - The number of automatic repairs for this tenant's journal
 
 ## queue.state.json
 
-每个租户的 `queue.state.json` 现在除了基础 offset / sequence 状态，还会保存 journal 健康信息。
+Each tenant's `queue.state.json` now stores journal health information in addition to the basic offset and
+sequence state.
 
-关键点：
+Key points:
 
-- `Format` 以字符串形式持久化，例如 `BinaryV1`
-- `CorruptTailDetected`、`LastCorruptTailDetectedAtUtc`、`LastCorruptTailOffset`、`AutoRepairCount` 会在坏尾检测或自动修复时更新
+- `Format` is persisted as a string, for example `BinaryV1`
+- `CorruptTailDetected`, `LastCorruptTailDetectedAtUtc`, `LastCorruptTailOffset`, and `AutoRepairCount` are updated when a corrupt tail is detected or automatically repaired
 
-这意味着：
+This means:
 
-- 不看日志，也能从状态文件恢复最近一次 journal 健康事件
-- projection maintenance 查询可以直接把这些状态向上层暴露
+- You can recover the most recent journal health event from the state file without reading logs
+- Projection maintenance queries can surface that state directly to callers
 
-## 日志事件
+## Log events
 
-当前日志中已经为关键路径设置了固定 `EventId`，方便外部日志平台按事件类型做过滤和告警。
+The key paths already use fixed `EventId` values so an external logging platform can filter and alert by
+event type.
 
 ### FileQueueEventJournal
 
-- `4101`: 读取时发现坏尾
-- `4102`: 自动截断修复坏尾
-- `4103`: state 扫描时发现坏尾
+- `4101`: corrupt tail found while reading
+- `4102`: corrupt tail truncated and repaired automatically
+- `4103`: corrupt tail found during a state scan
+- `4104`: read offset recovered after a misaligned offset (debug level)
 
 ### QueueEventProjectionService
 
-- `4201`: 检测到 sequence gap
-- `4202`: gap 后自动 orphan recovery 失败
+- `4201`: sequence gap detected
+- `4202`: automatic orphan recovery failed after a gap
 
-## 告警建议
+## Alerting suggestions
 
-如果要接 Prometheus / OpenTelemetry / 其他指标平台，建议先从下面几条规则开始：
+If you are wiring this into Prometheus / OpenTelemetry / another metrics platform, start with these rules:
 
 - `sequence_gap.detected > 0`
-  - 建议级别：warning
-  - 表示 journal 条目连续性被破坏，需要确认是否存在丢条或外部手工修改
+  - Suggested severity: warning
+  - Means journal entry contiguity was broken; confirm whether records were lost or the journal was modified externally
 - `sequence_gap.recovery_failed > 0`
-  - 建议级别：critical
-  - 表示系统已经检测到 gap，但自动补偿失败，通常需要人工介入
+  - Suggested severity: critical
+  - Means a gap was detected but automatic compensation failed, which usually needs manual intervention
 - `corrupt_tail.detected > 0`
-  - 建议级别：warning
-  - 表示 journal 出现了坏尾，虽然系统可能已自动处理，但仍应关注底层磁盘/进程退出稳定性
-- `corrupt_tail.auto_repaired` 持续增长
-  - 建议级别：warning
-  - 表示系统在不断依赖自动修复，通常意味着进程退出、文件系统或底层存储存在持续性问题
+  - Suggested severity: warning
+  - Means the journal developed a corrupt tail; even if the system handled it, watch disk and process-exit stability
+- `corrupt_tail.auto_repaired` trending upward
+  - Suggested severity: warning
+  - Means the system keeps depending on automatic repair, which usually points at recurring process exits or filesystem/storage problems
 
-## 实际理解方式
+## How to read the signals together
 
-推荐把三层信号一起看：
+Reading all three layers together is recommended:
 
-- metrics：适合做趋势统计和告警
-- `QueueProjectionTenantState`：适合做运维查询和租户级排障
-- `queue.state.json` / 日志：适合做单租户事件回溯
+- metrics: best for trend analysis and alerting
+- `QueueProjectionTenantState`: best for operational queries and per-tenant troubleshooting
+- `queue.state.json` / logs: best for reconstructing events for a single tenant
 
-如果三者同时出现异常，优先级建议是：
+If all three look wrong at once, work in this order:
 
-1. 先看 `sequence_gap.recovery_failed`
-2. 再看 `JournalCorruptTailDetected` 和 `LastJournalCorruptTailOffset`
-3. 最后结合日志事件和 tenant 物理文件情况确认是否需要人工补救
+1. Start with `sequence_gap.recovery_failed`
+2. Then check `JournalCorruptTailDetected` and `LastJournalCorruptTailOffset`
+3. Finally combine the log events with the tenant's physical files to decide whether manual repair is needed

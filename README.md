@@ -25,11 +25,16 @@ matching the consuming project's target framework, and each asset declares a mat
 | Target | Microsoft.Extensions / System packages | Microsoft.Data.Sqlite | SQLitePCLRaw |
 |---|---|---|---|
 | `netstandard2.0` | `[10.0.0,11.0.0)` | `[10.0.0,11.0.0)` | `[2.1.14,3.0.0)` |
-| `net8.0` | `[8.0.0,9.0.0)`（`System.Text.Json` 为 `[8.0.6,9.0.0)`） | `[8.0.0,9.0.0)` | `[2.1.14,3.0.0)` |
+| `net8.0` | `[8.0.0,9.0.0)` (`System.Text.Json` is `[8.0.6,9.0.0)`) | `[8.0.0,9.0.0)` | `[2.1.14,3.0.0)` |
 | `net9.0` | `[9.0.0,10.0.0)` | `[9.0.0,10.0.0)` | `[2.1.14,3.0.0)` |
 | `net10.0` | `[10.0.0,11.0.0)` | `[10.0.0,11.0.0)` | `[3.0.5,4.0.0)` |
 
-依赖声明使用范围而不是固定补丁版本：下界降到该 TFM 的首个版本（net8 的 `System.Text.Json` 因安全修复从 `8.0.6` 起步），消费者已有的同大版本更高补丁不会被强制降级。上界限定到下一个大版本，避免 net8/net9 消费者跨到 10.x 后与 SQLitePCLRaw 2.x/3.x 资产不匹配。NuGet pack 会把无上界的 `[9.0.0, )` 归一化成固定 `9.0.0`，所以这里使用带下界和上界的范围。
+Dependency declarations use ranges rather than pinned patch versions: the lower bound drops to that
+TFM's first version (net8's `System.Text.Json` starts at `8.0.6` because of a security fix), so a
+consumer's existing higher patch in the same major version is never forced downward. The upper bound
+stops at the next major version, which keeps net8/net9 consumers from crossing into 10.x and hitting a
+SQLitePCLRaw 2.x/3.x asset mismatch. NuGet pack normalizes an unbounded `[9.0.0, )` into a fixed
+`9.0.0`, which is why these ranges carry both a lower and an upper bound.
 
 A `netstandard2.0` library compiles against the `netstandard2.0` asset; when a .NET 8/9/10 application
 consumes it, NuGet resolves the application's own target framework asset instead.
@@ -257,6 +262,12 @@ Orphaned-metadata reconciliation runs on its own schedule (`OrphanMetadataCleanu
 minutes) rather than inside the main cleanup loop, so a full tenant walk cannot delay completed-file
 deletion. `MaxOrphanMetadataScanPerRun` (default 200000, `0` = unlimited) caps how many records one pass
 inspects; the remainder resumes from a saved cursor on the next pass.
+
+The budget is applied at page boundaries only, and a non-zero value is rounded up to whole 500-record
+pages, so even a very small budget keeps advancing the cursor instead of re-reading the same page.
+Negative values are rejected at startup. Reconciliation is controlled by
+`OrphanMetadataCleanupInterval` alone: disabling `CleanupOptions.Enabled` does not turn it off, and
+setting the interval to `00:00:00` disables just this pass.
 
 ### Continuous FileWatcher ingestion
 
