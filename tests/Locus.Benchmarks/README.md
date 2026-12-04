@@ -52,6 +52,17 @@ dotnet run -c Release --project tests/Locus.Benchmarks --filter "Locus.Benchmark
 # Metadata cold-start memory validation (SQLite cold state never enters memory)
 dotnet run -c Release --project tests/Locus.Benchmarks -- metadata-cold-start-memory --cold 900000 --hot 100 --cold-query-limit 100
 
+# Queue journal format benchmarks (JSONL vs. binary)
+dotnet run -c Release --project tests/Locus.Benchmarks --filter "Locus.Benchmarks.QueueLogSingleRecordBenchmarks*"
+dotnet run -c Release --project tests/Locus.Benchmarks --filter "Locus.Benchmarks.QueueLogBurstBenchmarks*"
+
+# Phase A/B architecture benchmarks
+dotnet run -c Release --project tests/Locus.Benchmarks --filter "Locus.Benchmarks.WriteBurstEnqueueBenchmarks*"
+dotnet run -c Release --project tests/Locus.Benchmarks --filter "Locus.Benchmarks.StalePendingQueueBenchmarks*"
+dotnet run -c Release --project tests/Locus.Benchmarks --filter "Locus.Benchmarks.OrphanRebuildMemoryBenchmarks*"
+dotnet run -c Release --project tests/Locus.Benchmarks --filter "Locus.Benchmarks.CompletionGuardContentionBenchmarks*"
+dotnet run -c Release --project tests/Locus.Benchmarks --filter "Locus.Benchmarks.OrphanRebuildBudgetBenchmarks*"
+
 # Generate the point 5/6 parameter matrix comparison panel (runs the benchmarks and emits Markdown)
 pwsh ./tests/Locus.Benchmarks/build-phase56-matrix-panel.ps1
 
@@ -69,6 +80,9 @@ dotnet run -c Release --project tests/Locus.Benchmarks --filter "*ConcurrentWrit
 
 # Run only the metadata add tests
 dotnet run -c Release --project tests/Locus.Benchmarks --filter "*AddOrUpdateAsync_Single*"
+
+# Run only the paged tenant listing
+dotnet run -c Release --project tests/Locus.Benchmarks --filter "*GetByTenantAsync_Page*"
 ```
 
 ## Benchmark classes
@@ -77,9 +91,10 @@ dotnet run -c Release --project tests/Locus.Benchmarks --filter "*AddOrUpdateAsy
 Measures the performance of the file metadata repository (Write-Behind + `_pendingKeys` index architecture):
 - **AddOrUpdate single file metadata**: add/update performance for a single file's metadata (memory first, O(1))
 - **Get file metadata (cache hit)**: metadata lookup latency on a cache hit (pure ConcurrentDictionary lookup)
-- **Get non-existent file (returns null)**: latency for querying a non-existent key (no LiteDB fallback, returns null directly)
+- **Get non-existent file (returns null)**: latency for querying a non-existent key (no storage fallback, returns null directly)
 - **Batch insert 100 files**: performance of batch inserting 100 files
 - **Get next pending file (100-file pool, stable state)**: getting the next pending file from a fixed 100-file pool (`_pendingKeys` O(n_pending) scan)
+- **Get tenant page (skip 0, take 50)**: paged tenant listing served by SQL `LIMIT`/`OFFSET` (cost stays flat as the tenant grows)
 
 ### 2. DirectoryQuotaBenchmarks
 Measures directory quota management performance:
@@ -94,7 +109,7 @@ Measures directory quota management performance:
 Measures tenant management performance:
 - **Create tenant**: performance of creating a tenant
 - **Get tenant (cache hit)**: getting a tenant on a cache hit
-- **Get tenant (cache miss)**: getting a tenant on a cache miss
+- **Get tenant (cache miss)**: getting a tenant on a cache miss (tenant JSON read from disk)
 - **Get tenant with auto-create**: performance of auto-creating a tenant
 - **Check tenant enabled**: checking whether a tenant is enabled
 - **Enable tenant**: enabling a tenant
@@ -172,6 +187,40 @@ Aggregates the point 1-4 benchmark results into one comparable Markdown panel:
 - Output file: `BenchmarkDotNet.Artifacts/results/Locus.Benchmarks.Phase14-Benchmark-Panel.md`
 - The detail table includes `RatioVsBaseline` (ratio versus baseline, x)
 
+### 17. QueueLogSingleRecordBenchmarks
+Measures single-record `queue.log` append latency for every journal format:
+- **queue.log single record append** (baseline): one `FileQueueEventJournal.AppendAsync` call per invocation
+- Parameter matrix: `Format = [JsonLines, BinaryV1]` × `AckMode = [Durable, Balanced, Async]` × `LingerMs = [1, 2]`
+
+### 18. QueueLogBurstBenchmarks
+Measures `queue.log` append throughput under burst concurrency:
+- **queue.log burst append (single tenant contention)** (baseline): 512 appends split across workers that all target one tenant
+- **queue.log burst append (multi-tenant fan-out)**: the same 512 appends spread over up to eight tenants
+- Parameter matrix: `Format = [JsonLines, BinaryV1]` × `AckMode = [Durable, Balanced]` × `LingerMs = [1, 2]` × `Concurrency = [8, 32]`
+
+### 19. WriteBurstEnqueueBenchmarks
+Measures `MetadataRepository` write-behind enqueue overhead under a write burst:
+- **write-burst enqueue overhead**: 2048 `AddOrUpdateAsync` calls across 32 workers against a bounded persistence queue
+
+### 20. StalePendingQueueBenchmarks
+Measures how stale pending-queue generations affect dequeue cost:
+- **stale-pending-queue dequeue**: `GetNextPendingFileAsync` after 1024 repeated Pending updates of the same record
+
+### 21. OrphanRebuildMemoryBenchmarks
+Measures the allocation profile of orphan-rebuild path lookups:
+- **orphan-rebuild baseline full HashSet** (baseline): materializes a full path set over 8000 metadata rows
+- **orphan-rebuild current on-demand lookup**: looks each path up on demand without materializing the full set
+
+### 22. CompletionGuardContentionBenchmarks
+Measures completion-guard striping under high-cardinality concurrent completions:
+- **completion contention by stripe count**: 256 workers completing 8192 files
+- Parameter matrix: `CompletionGuardStripeCount = [64, 256]`
+
+### 23. OrphanRebuildBudgetBenchmarks
+Compares one unbudgeted orphan-rebuild pass with budgeted resume passes:
+- **orphan-rebuild single-pass full budget** (baseline): a single pass with an unlimited orphan budget
+- **orphan-rebuild budgeted resume until complete**: repeated 128-file passes until the rebuild completes
+
 ## Metric reference
 
 BenchmarkDotNet reports the following key metrics:
@@ -183,103 +232,40 @@ BenchmarkDotNet reports the following key metrics:
 - **Gen0/Gen1/Gen2**: GC collection counts (per 1000 operations)
 - **Allocated**: memory allocated per operation
 
-## Actual benchmark results
+## Recording results
 
-> Test environment: Intel Core i5-9400 CPU 2.90GHz (Coffee Lake), 6 cores, .NET 10.0.0, Windows 11 24H2
+Results depend on the machine, the .NET SDK and the exact commit, and several benchmark bodies changed
+after the earlier tables were captured (the decrement benchmark no longer measures a compensating
+increment, `MixedOperations` seeds its dataset outside the measured body, the tenant cache-miss case no
+longer measures an exception path, queue log benchmarks cover both `JsonLines` and `BinaryV1`, and the
+watcher prune/trim benchmarks arm their counters). Keeping a second copy of those numbers here made them
+drift, so this file deliberately stores none.
 
-### StoragePool write throughput (single-threaded)
+To record a run:
 
-| FileSize | Mean | StdDev | Allocated |
-|----------|------|--------|-----------|
-| 100 KB | 1.074 ms | 0.086 ms | 7.34 KB |
-| 1 MB | 1.296 ms | 0.023 ms | 7.34 KB |
-| 10 MB | 4.736 ms | 0.400 ms | 12.55 KB |
+```bash
+dotnet run -c Release --project tests/Locus.Benchmarks --filter "<class or method filter>" --exporters markdown csv
+```
 
-### StoragePool concurrent write scaling (1 MB/file, iterationCount=10)
+Commit or attach the generated `BenchmarkDotNet.Artifacts/results/*-report-github.md` file together with:
 
-| Concurrency | Mean | StdDev | Allocated |
-|-------------|------|--------|-----------|
-| 1 writer (baseline) | 2.839 ms | 0.350 ms | 77.04 KB |
-| 10 concurrent writers | 26.368 ms | 6.849 ms | 273.52 KB |
-| 50 concurrent writers | 113.463 ms | 10.608 ms | 701.02 KB |
-| 100 concurrent writers | 228.952 ms | 11.859 ms | 1163.76 KB |
+- the commit hash and whether the worktree was clean,
+- `dotnet --info` (SDK/runtime) and the OS build,
+- CPU model, core count, storage type (SSD/HDD) and whether the run was inside a container or sandbox.
 
-### End-to-end concurrency scenarios (iterationCount=10)
-
-| Method | threadCount | Mean | StdDev | Allocated |
-|--------|-------------|------|--------|-----------|
-| 10 concurrent reads (write+read) | — | 14.413 ms | 4.913 ms | 1520.69 KB |
-| Mixed read/write (20 ops) | — | 8.312 ms | 0.469 ms | 1157.40 KB |
-| Concurrent writes | 10 | 3.076 ms | 0.174 ms | 380.72 KB |
-| Concurrent writes | 50 | 14.249 ms | 1.270 ms | 1644.43 KB |
-| Concurrent writes | 100 | 25.319 ms | 1.970 ms | 2781.31 KB |
-
-> `ConcurrentReads_PureRead` was added to measure pure read latency on its own; run the latest benchmarks to get separate numbers.
-
-### Directory quota operations (lock-free CAS)
-
-| Method | Mean | StdDev | Allocated |
-|--------|------|--------|-----------|
-| Check can add file (no limit) | 141.25 ns | 2.966 ns | 176 B |
-| Check can add file (with limit) | 139.07 ns | 1.272 ns | 176 B |
-| **Increment file count** | **94.80 ns** | **0.906 ns** | **72 B** |
-| Decrement file count | 231.05 ns | 0.968 ns | 248 B |
-| Set directory limit | 2.916 ms | 11.215 μs | 142.2 KB |
-| Get file count | 145.41 ns | 0.194 ns | 232 B |
-
-### Volume health checks (30s TTL cache)
-
-| Method | Mean | StdDev | Allocated |
-|--------|------|--------|-----------|
-| IsHealthy (cached) | 17.88 ns | 0.065 ns | 0 B |
-| AvailableSpace (cached) | 22.33 ns | 0.029 ns | 0 B |
-| TotalCapacity (cached) | 22.32 ns | 0.022 ns | 0 B |
-
-### Metadata operations (Write-Behind + `_pendingKeys` index)
-
-| Method | Mean | StdDev | Allocated |
-|--------|------|--------|-----------|
-| AddOrUpdate single file | 1.878 μs | 121.9 ns | 2.4 KB |
-| Get file (cache hit) | 40.91 ns | 0.062 ns | 72 B |
-| Get non-existent file (returns null) | 34.87 ns | 0.017 ns | 0 B |
-| Batch insert 100 files | 237.9 μs | 17.73 μs | 63.4 KB |
-| Get next pending file (100-file pool) | 2.975 μs | 316.1 ns | 1.4 KB |
-
-### Tenant management (5-minute cache)
-
-| Method | Mean | StdDev | Allocated |
-|--------|------|--------|-----------|
-| Create tenant | 2.589 ms | 1.854 ms | 7.0 KB |
-| Get tenant (cache hit) | 81.95 ns | 0.230 ns | 104 B |
-| Get tenant (cache miss) | 24.23 μs | 105.8 ns | 1.28 KB |
-| Get tenant (auto-create) | 2.116 ms | 1.177 ms | 9.3 KB |
-| Check tenant enabled (cache hit) | 89.86 ns | 2.417 ns | 104 B |
-| Enable tenant | 3.060 ms | 1.267 ms | 21.1 KB |
-| Disable tenant | 1.864 ms | 274.2 μs | 14.3 KB |
-
-### Key takeaways
-
-- ⚡ **Directory quota CAS lock-free**: 94.80 ns per count increment (vs. the old SemaphoreSlim + LiteDB synchronous write at ~200 μs, roughly **2000x** faster)
-- ⚡ **Volume health/space caching**: 17–22 ns, eliminating the extra disk I/O on every write (the old version created and deleted a temp file on every write)
-- ⚡ **Metadata cache hit**: 40.91 ns (pure ConcurrentDictionary lookup; the old 317.7 ns measurement was inflated because AddOrUpdateAsync was mistakenly included in the measured scope)
-- ⚡ **Metadata Write-Behind**: 1.878 μs per file (memory first, LiteDB persisted asynchronously in the background)
-- ⚡ **`_pendingKeys` index**: GetNextPendingFileAsync drops from an O(n_active) full scan to an O(n_pending) linear scan; the old 5.886 ms measurement was badly distorted by accumulated state — the real value is 2.975 μs (100-file pool)
-- ⚡ **Tenant cache**: 82–90 ns (5-minute cache, far below the old JSON file read at ~24 μs)
-- ✅ **100 KB file write**: ~1.1 ms end to end (quota check + disk write + metadata)
-- ✅ **100 concurrent writes (1 MB/file)**: 229 ms, StdDev 5.2% (iterationCount=10, more reliable statistics)
-
-> **Note**: Concurrent write StdDev is affected by system scheduling jitter. Actual performance depends on the hardware configuration (CPU, disk type: HDD vs SSD).
-> The "10 concurrent reads" StdDev in `ConcurrentOperationsBenchmarks` is relatively large (4.9 ms)
-> because read scenarios involve disk I/O and are heavily influenced by OS caching and scheduling; the absolute error is still within an acceptable range.
+When adding results to a pull request, use one table per benchmark class and keep the BenchmarkDotNet
+column names (`Mean`, `Error`, `StdDev`, `Allocated`). Do not paste numbers from a different commit as if
+they described the current one.
 
 ## Optimization recommendations
 
-Based on the benchmark results, consider the following directions if you run into performance problems:
+Record a baseline first, then use the directions below when a scenario regresses against that baseline.
+The parenthesised numbers are order-of-magnitude hints from earlier runs, not acceptance thresholds.
 
 1. **If metadata queries are slow** (cache hit > 100 ns, or GetNextPendingFileAsync > 10 μs):
    - Check that the `_pendingKeys` index is working correctly (it should scan only Pending files, not all active files)
    - If the number of active files is huge (>100k), consider running the cleanup service more frequently so PermanentlyFailed files are purged in time
-   - Check whether many Completed files are not cleaned up in time, making the LiteDB database too large
+   - Check whether many Completed files are not cleaned up in time, making the SQLite database too large
 
 2. **If concurrent writes are slow** (> 250 ms / 100 writes):
    - First check disk I/O throughput (sequential 100 KB file writes of < 1.1 ms is a normal level)
@@ -321,7 +307,6 @@ Result files are stored in the `BenchmarkDotNet.Artifacts/results/` directory, w
 ## Related documentation
 
 - [BenchmarkDotNet documentation](https://benchmarkdotnet.org/)
-- [LiteDB performance documentation](https://www.litedb.org/docs/performance/)
 
 ## P0-2 Peak Memory Validation (100k+ files)
 
@@ -358,51 +343,18 @@ Run cold-start active-index loading benchmark:
 dotnet run -c Release --project tests/Locus.Benchmarks --filter "Locus.Benchmarks.MetadataRepositoryColdStartBenchmarks*"
 ```
 
-## Architecture-Sensitive Benchmark Update (2026-04-09)
+## Benchmark adjustments after the dead-letter lifecycle change
 
-The benchmark suite was refreshed after the queue/cleanup architecture changes introduced dead-letter
-disposition and made `DeadLettered` part of the active metadata lifecycle.
+The benchmark suite was updated when the queue/cleanup lifecycle changed:
 
-### Benchmark adjustments
-
-- `CleanupLargeTenantBenchmarks` now seeds real permanently failed files on a mounted volume instead of
+- `CleanupLargeTenantBenchmarks` seeds real permanently failed files on a mounted volume instead of
   benchmarking the already-missing-file fallback path.
-- The cleanup benchmark now compares the current default `MoveToDeadLetter` path with the optional
-  `Delete` disposition so we can track the extra cost of preserving dead-letter artifacts.
-- `MetadataRepositoryColdStartBenchmarks` now includes `DeadLettered` rows in the 20,000-file startup
-  dataset and probes a dead-lettered record after load to keep the new state in the measured path.
+- The cleanup benchmark compares the default `MoveToDeadLetter` disposition with the optional `Delete`
+  disposition, so the extra cost of preserving dead-letter artifacts is visible.
+- `MetadataRepositoryColdStartBenchmarks` includes `DeadLettered` rows in the startup dataset and probes a
+  dead-lettered record after load, keeping the new state in the measured path.
 
-### Latest results
+Record the resulting numbers with the run, as described in [Recording results](#recording-results).
 
-Environment:
-- Ran on 2026-04-09 outside the sandbox.
-- BenchmarkDotNet v0.15.8, .NET 10.0.5, Windows 11 25H2.
-- Intel Core Ultra 9 185H, 22 logical cores / 16 physical cores.
-
-#### Cleanup Status Path
-
-| Scenario | Processing | PermanentlyFailed | Mean | StdDev | Allocated |
-|----------|-----------:|------------------:|-----:|-------:|----------:|
-| Move to dead letter | 1200 | 800 | 848.0 ms | 21.56 ms | 19.28 MB |
-| Delete permanently failed files | 1200 | 800 | 559.8 ms | 76.37 ms | 13.97 MB |
-
-Notes:
-- The current default `MoveToDeadLetter` path is about 51.5% slower than `Delete` in this synthetic run.
-- The additional cost comes from moving physical files and preserving metadata in `DeadLettered` state.
-
-#### Metadata Cold Start (includes `DeadLettered`)
-
-| Active files | Startup batch size | Mean | StdDev | Allocated |
-|-------------:|-------------------:|-----:|-------:|----------:|
-| 20000 | 512 | 114.6 ms | 22.38 ms | 29.94 MB |
-| 20000 | 2000 | 111.9 ms | 14.62 ms | 29.55 MB |
-
-Notes:
-- Including `DeadLettered` rows did not materially change the cold-start profile between the two tested
-  batch sizes.
-- `StartupLoadBatchSize=2000` was slightly faster and allocated slightly less memory in this run.
-
-### Raw reports
-
-- `BenchmarkDotNet.Artifacts/results/Locus.Benchmarks.CleanupLargeTenantBenchmarks-report-github.md`
-- `BenchmarkDotNet.Artifacts/results/Locus.Benchmarks.MetadataRepositoryColdStartBenchmarks-report-github.md`
+Every run writes its own reports under `BenchmarkDotNet.Artifacts/results/`; attach the ones for the
+scenario you changed instead of copying values into this file.

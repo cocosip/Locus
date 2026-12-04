@@ -25,15 +25,16 @@ namespace Locus.Benchmarks
     [SimpleJob(warmupCount: 3, iterationCount: 10)]
     public class ConcurrentOperationsBenchmarks : IDisposable
     {
-        private IFileSystem _fileSystem;
-        private MetadataRepository _metadataRepository;
-        private DirectoryQuotaRepository _quotaRepository;
-        private StoragePool _storagePool;
-        private IStorageVolume _volume;
-        private ITenantContext _tenant;
+        private IFileSystem _fileSystem = null!;
+        private MetadataRepository _metadataRepository = null!;
+        private DirectoryQuotaRepository _quotaRepository = null!;
+        private StoragePool _storagePool = null!;
+        private IStorageVolume _volume = null!;
+        private ITenantContext _tenant = null!;
         private List<string> _readBenchmarkFileKeys = new List<string>();
-        private string _testDirectory;
-        private string _volumePath;
+        private List<string> _mixedOperationsSeedKeys = new List<string>();
+        private string _testDirectory = null!;
+        private string _volumePath = null!;
         private byte[][] _writePayloads = Array.Empty<byte[]>();
 
         [GlobalSetup]
@@ -211,17 +212,27 @@ namespace Locus.Benchmarks
             await reader.ReadToEndAsync();
         }
 
-        [Benchmark(Description = "Mixed read/write operations (20 ops)")]
-        public async Task MixedOperations()
+        /// <summary>
+        /// Seeds the per-iteration read corpus for <see cref="MixedOperations"/> so the measured body
+        /// contains only the 20 operations the benchmark name promises.
+        /// </summary>
+        [IterationSetup(Target = nameof(MixedOperations))]
+        public async Task SeedMixedOperationsAsync()
         {
-            // Pre-populate some files
-            var fileKeys = new List<string>();
+            _mixedOperationsSeedKeys = new List<string>(capacity: 5);
             for (int i = 0; i < 5; i++)
             {
                 var content = new MemoryStream(Encoding.UTF8.GetBytes($"Existing {i}"));
                 var key = await _storagePool.WriteFileAsync(_tenant, content, null, CancellationToken.None);
-                fileKeys.Add(key);
+                _mixedOperationsSeedKeys.Add(key);
             }
+        }
+
+        [Benchmark(Description = "Mixed read/write operations (20 ops)")]
+        public async Task MixedOperations()
+        {
+            // The read corpus is seeded in SeedMixedOperationsAsync, outside the measured body.
+            var fileKeys = _mixedOperationsSeedKeys;
 
             // Benchmark: 10 writes + 10 reads
             var tasks = new List<Task>();

@@ -36,6 +36,7 @@ namespace Locus.Storage
         /// <param name="options">Cleanup options.</param>
         /// <param name="logger">Logger.</param>
         /// <param name="startupCoordinator">Startup gate.</param>
+        [Obsolete("Use the constructor without IFileScheduler; orphaned-metadata cleanup is handled by OrphanedMetadataCleanupService.")]
         public BackgroundCleanupService(
             IStorageCleanupService cleanupService,
             IFileScheduler fileScheduler,
@@ -439,6 +440,40 @@ namespace Locus.Storage
         /// Default: 200 milliseconds.
         /// </summary>
         public TimeSpan DatabaseOptimizationPauseBetweenBatches { get; set; } = TimeSpan.FromMilliseconds(200);
+
+        /// <summary>
+        /// Validates the cleanup option values.
+        /// Negative intervals are rejected because the hosted cleanup service cannot schedule them
+        /// and would stop the host on its first tick.
+        /// </summary>
+        /// <exception cref="InvalidOperationException">Thrown when an interval is negative.</exception>
+        public void Validate()
+        {
+            ThrowIfNegative(CleanupInterval, nameof(CleanupInterval), "Use a positive interval.");
+            if (CleanupInterval <= TimeSpan.Zero)
+            {
+                throw new InvalidOperationException(
+                    "CleanupOptions.CleanupInterval must be greater than zero. Disable cleanup with CleanupOptions.Enabled=false instead of a zero interval, which would spin the cleanup loop.");
+            }
+
+            ThrowIfNegative(InitialDelay, nameof(InitialDelay), "Use TimeSpan.Zero to start immediately.");
+            ThrowIfNegative(JunkFileCleanupInterval, nameof(JunkFileCleanupInterval), "Use null or TimeSpan.Zero to sweep on every cleanup cycle.");
+            ThrowIfNegative(ProcessingTimeout, nameof(ProcessingTimeout), "Use TimeSpan.Zero to disable timed-out file recovery.");
+            ThrowIfNegative(FailedFileRetentionPeriod, nameof(FailedFileRetentionPeriod), "Use TimeSpan.Zero to retire failed files on the next cleanup cycle.");
+            ThrowIfNegative(CompletedFileRetentionPeriod, nameof(CompletedFileRetentionPeriod), "Use TimeSpan.Zero to reap completed files on the next cleanup cycle.");
+            ThrowIfNegative(DatabaseOptimizationInterval, nameof(DatabaseOptimizationInterval), "Use null or TimeSpan.Zero to skip automatic optimization.");
+            ThrowIfNegative(DatabaseOptimizationPauseBetweenBatches, nameof(DatabaseOptimizationPauseBetweenBatches), "Use TimeSpan.Zero to run optimization batches back to back.");
+            ThrowIfNegative(OrphanMetadataCleanupInterval, nameof(OrphanMetadataCleanupInterval), "Use TimeSpan.Zero to disable the pass.");
+        }
+
+        private static void ThrowIfNegative(TimeSpan? value, string propertyName, string remedy)
+        {
+            if (value.HasValue && value.Value < TimeSpan.Zero)
+            {
+                throw new InvalidOperationException(
+                    $"CleanupOptions.{propertyName} cannot be negative. {remedy}");
+            }
+        }
     }
 
     /// <summary>

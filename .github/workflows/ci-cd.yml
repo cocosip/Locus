@@ -45,17 +45,17 @@ jobs:
 
     steps:
     - name: Checkout code
-      uses: actions/checkout@v7
+      uses: actions/checkout@v4
       with:
         fetch-depth: 0
 
     - name: Setup .NET
-      uses: actions/setup-dotnet@v6
+      uses: actions/setup-dotnet@v4
       with:
         dotnet-version: ${{ env.DOTNET_VERSIONS }}
 
     - name: Cache NuGet packages
-      uses: actions/cache@v6
+      uses: actions/cache@v4
       with:
         path: ${{ env.NUGET_PACKAGES }}
         key: ${{ runner.os }}-nuget-${{ hashFiles('**/*.csproj', '**/Directory.Packages.props') }}
@@ -108,7 +108,7 @@ jobs:
 
     - name: Upload test results
       if: always()
-      uses: actions/upload-artifact@v7
+      uses: actions/upload-artifact@v4
       with:
         name: test-results
         path: '**/test-results.trx'
@@ -116,7 +116,7 @@ jobs:
 
     - name: Upload coverage report
       if: always()
-      uses: actions/upload-artifact@v7
+      uses: actions/upload-artifact@v4
       with:
         name: coverage-report
         path: ./coverage/**/coverage.cobertura.xml
@@ -187,7 +187,7 @@ jobs:
 
     - name: Upload verified packages and release notes
       if: env.PACKAGE_BUILD == 'true'
-      uses: actions/upload-artifact@v7
+      uses: actions/upload-artifact@v4
       with:
         name: nuget-packages
         path: ./packages/
@@ -206,12 +206,12 @@ jobs:
 
     steps:
     - name: Setup .NET
-      uses: actions/setup-dotnet@v6
+      uses: actions/setup-dotnet@v4
       with:
         dotnet-version: 10.0.x
 
     - name: Download verified packages and release notes
-      uses: actions/download-artifact@v8
+      uses: actions/download-artifact@v4
       with:
         name: nuget-packages
         path: ./packages

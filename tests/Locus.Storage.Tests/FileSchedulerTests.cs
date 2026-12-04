@@ -2061,7 +2061,7 @@ namespace Locus.Storage.Tests
                 }, CancellationToken.None);
             }
 
-            await Task.Delay(100);
+            await TestFileWaits.ReleaseFileHandlesAsync(Path.Combine(_metadataDir, coldTenantId, "metadata.db"));
             SqliteConnection.ClearAllPools();
 
             var tenantQuotaManager = new Mock<ITenantQuotaManager>(MockBehavior.Strict);

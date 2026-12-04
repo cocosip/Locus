@@ -483,115 +483,11 @@ while (true)
 ### Benchmark Results
 
 Performance benchmarks run with BenchmarkDotNet; each table notes the machine and date it was measured on.
+The authoritative per-class, per-run results (including environment details) live in
 
-#### Write Throughput (Single-Threaded, 100 KB file)
+Benchmarks are machine- and commit-specific; numbers move whenever the measured code or the harness changes. This file therefore keeps no copied results. The benchmark project ([`tests/Locus.Benchmarks`](tests/Locus.Benchmarks)) is the single source of truth: run it on the target hardware and record the BenchmarkDotNet `-report-github.md` artifact with the commit, .NET version, OS and host, or attach it to the pull request that changes a measured path.
 
-Measured on Intel Core i5-9400 CPU 2.90GHz (Coffee Lake), 6 cores, .NET 10.0.0, Windows 11.
-
-| File Size | Mean Time | Allocated | Notes |
-|-----------|-----------|-----------|-------|
-| 100 KB | 1.074 ms | 7.34 KB | End-to-end: quota check + disk write + metadata |
-| 1 MB | 1.296 ms | 7.34 KB | I/O dominated |
-| 10 MB | 4.736 ms | 12.55 KB | I/O dominated |
-
-#### Concurrent Write Scalability (1 MB per write)
-
-| Concurrency | Mean Time | StdDev | Allocated | Notes |
-|-------------|-----------|--------|-----------|-------|
-| 1 writer (baseline) | 2.839 ms | 0.350 ms | 77.04 KB | Single-threaded baseline |
-| 10 concurrent writers | 26.368 ms | 6.849 ms | 273.52 KB | All 10 writes in parallel |
-| 50 concurrent writers | 113.463 ms | 10.608 ms | 701.02 KB | All 50 writes in parallel |
-| 100 concurrent writers | 228.952 ms | 11.859 ms | 1163.76 KB | All 100 writes in parallel |
-
-#### Metadata Operations (Write-Behind + `_pendingKeys` Index)
-
-Latest local run: Intel Core Ultra 9 185H, .NET 10.0.14, 2026-11-11 (BenchmarkDotNet v0.15.8, IterationCount=5, WarmupCount=3).
-
-| Operation | Mean Time | Allocated | Notes |
-|-----------|-----------|-----------|-------|
-| AddOrUpdate single file | 6.96 μs | 1.57 KB | ⚡ Memory-first, async SQLite persistence |
-| Get file metadata (cache hit) | 70.09 ns | 280 B | ⚡ ConcurrentDictionary lookup |
-| Get non-existent file (returns null) | 20.13 μs | 4.97 KB | Cache miss → null, no SQLite fallback |
-| Batch insert 100 files | 704.1 μs | 196.5 KB | ~7.0 μs per file |
-| Get next pending file (100-file pool) | 61.69 ns | 0 B | ⚡ FIFO dequeue via `_pendingKeys` |
-| Get tenant page (skip 0, take 50) | 204.37 μs | 55.74 KB | SQL `LIMIT/OFFSET` + tenant drain (includes in-flight write-behind rows) |
-
-Write-path rows show notable iteration-to-iteration variance on this run (the tenant drain interleaves
-with the batch benchmarks), so treat `AddOrUpdate`/`Batch insert` as order-of-magnitude figures; the
-cache-hit, pending-dequeue and paging rows were stable.
-
-#### Directory Quota Operations (Lock-Free CAS)
-
-| Operation | Mean Time | Allocated | Notes |
-|-----------|-----------|-----------|-------|
-| Check can add (no limit) | 141.25 ns | 176 B | ⚡ AtomicQuotaState hot path |
-| Check can add (with limit) | 139.07 ns | 176 B | ⚡ Lock-free CAS comparison |
-| Increment file count | 94.80 ns | 72 B | ⚡ Lock-free CAS, near-zero contention |
-| Decrement file count | 231.05 ns | 248 B | Increment + decrement pair |
-| Set directory limit | 2.916 ms | 142.2 KB | SQLite write (persisted immediately) |
-| Get file count | 145.41 ns | 232 B | ⚡ AtomicQuotaState read |
-
-#### Volume Health & Space (TTL Cached)
-
-| Operation | Mean Time | Allocated | Notes |
-|-----------|-----------|-----------|-------|
-| IsHealthy | 17.88 ns | 0 B | ⚡ 30s TTL cache (no disk I/O) |
-| AvailableSpace | 22.33 ns | 0 B | ⚡ 30s TTL cache |
-| TotalCapacity | 22.32 ns | 0 B | ⚡ 30s TTL cache |
-
-#### Tenant Management
-
-| Operation | Mean Time | Allocated | Notes |
-|-----------|-----------|-----------|-------|
-| Create tenant | 2.589 ms | 7.0 KB | JSON write + directory creation |
-| Get tenant (cache hit) | 81.95 ns | 104 B | ⚡ 5-minute in-memory cache |
-| Get tenant (cache miss) | 24.23 μs | 1.28 KB | JSON file read + parse |
-| Get tenant (auto-create) | 2.116 ms | 9.3 KB | Create + load |
-| Check tenant enabled (cache hit) | 89.86 ns | 104 B | ⚡ Cache hit |
-| Enable tenant | 3.060 ms | 21.1 KB | JSON update + cache invalidation |
-| Disable tenant | 1.864 ms | 14.3 KB | JSON update + cache invalidation |
-
-#### End-to-End Concurrent Operations
-
-Last updated: 2026-02-28 (BenchmarkDotNet v0.15.8, .NET 10.0.0, IterationCount=10, WarmupCount=3)
-
-| Operation | threadCount | Mean Time | Allocated | Notes |
-|-----------|-------------|-----------|-----------|-------|
-| Core path: 100 concurrent writes (no Task.Run) | — | 77.599 ms | 26243.21 KB | Core path, no Task.Run |
-| 10 concurrent reads (pure read) | — | 0.653 ms | 104.10 KB | Read-only, no setup |
-| Core path: 10 concurrent reads (no Task.Run) | — | 2.128 ms | 104.43 KB | Core path, no Task.Run |
-| 10 concurrent reads (write+read) | — | 8.802 ms | 3132.49 KB | Includes pre-write setup + parallel reads |
-| Mixed read/write (20 ops) | — | 7.840 ms | 4417.77 KB | 10 writes + 10 reads concurrent |
-| Concurrent writes | 10 | 3.149 ms | 2158.13 KB | 10 simultaneous writes |
-| Concurrent writes | 50 | 13.551 ms | 10720.19 KB | 50 simultaneous writes |
-| Concurrent writes | 100 | 26.945 ms | 22256.45 KB | 100 simultaneous writes |
-
-`ConcurrentReads_PureRead` benchmark is now included to report read-only throughput separately from setup cost.
-
-**Key Findings**:
-- ⚡ **Directory quota CAS**: 94.80 ns per increment — lock-free atomic operations (vs. ~200 μs with SemaphoreSlim)
-- ⚡ **Volume health/space**: 17–22 ns — 30-second TTL cache eliminates one disk I/O per write
-- ⚡ **Metadata write-behind**: 6.96 μs per file — memory-first, SQLite persistence is async
-- ⚡ **Metadata cache hit**: 70.09 ns — pure ConcurrentDictionary lookup
-- ⚡ **Tenant paging**: 204 μs for a 50-row page — SQL `LIMIT/OFFSET`, no whole-tenant materialization
-- ✅ **Queue journal single append**: `Durable` ≈1.6–2.0 ms and `Balanced` ≈1.6–1.8 ms on the same run
-  (single record, high variance; both modes share the per-tenant writer batch path)
-- ⚡ **Tenant cache**: 82–90 ns — 5-minute cache keeps tenant lookups near-zero cost
-- ✅ **100 KB write**: ~1.1 ms end-to-end (quota check + disk write + metadata)
-- ✅ **100-concurrent writes (1 MB)**: 229 ms total for 100 simultaneous writes, StdDev 5.2%
-
-#### Architecture-Sensitive Update (2026-04-09)
-
-The benchmark suite was updated after the cleanup lifecycle changed from delete-only handling to the
-default dead-letter disposition, and after `DeadLettered` became part of the active metadata lifecycle.
-
-| Benchmark | Parameters | Mean | StdDev | Allocated |
-|-----------|------------|-----:|-------:|----------:|
-| Cleanup status path (`MoveToDeadLetter`) | 1200 processing + 800 permanently failed | 848.0 ms | 21.56 ms | 19.28 MB |
-| Cleanup status path (`Delete`) | 1200 processing + 800 permanently failed | 559.8 ms | 76.37 ms | 13.97 MB |
-| Cold-start active-index load (`StartupLoadBatchSize=512`) | 20000 active rows, includes `DeadLettered` | 114.6 ms | 22.38 ms | 29.94 MB |
-| Cold-start active-index load (`StartupLoadBatchSize=2000`) | 20000 active rows, includes `DeadLettered` | 111.9 ms | 14.62 ms | 29.55 MB |
-
+The benchmark classes, filters and parameter matrices are listed in [`tests/Locus.Benchmarks/README.md`](tests/Locus.Benchmarks/README.md), together with the metric definitions and the current hot-path expectations (queue journal append/flush, metadata write-behind, directory quota CAS, volume health caching, tenant cache).
 These numbers were collected on 2026-04-09 with BenchmarkDotNet v0.15.8, .NET 10.0.5, Windows 11 25H2,
 on an Intel Core Ultra 9 185H host, and the runs were executed outside the sandbox as requested.
 
@@ -663,7 +559,7 @@ Locus/
 │       └── ServiceCollectionExtensions.cs
 ├── tests/
 │   ├── Locus.FileSystem.Tests/  # 40 tests ✅
-│   ├── Locus.Storage.Tests/     # 636 tests ✅
+│   ├── Locus.Storage.Tests/     # 671 tests ✅
 │   ├── Locus.MultiTenant.Tests/ # 17 tests ✅
 │   ├── Locus.IntegrationTests/  # 9 tests ✅
 │   └── Locus.Benchmarks/        # Performance benchmarks

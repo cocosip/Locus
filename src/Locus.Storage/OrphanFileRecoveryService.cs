@@ -129,5 +129,26 @@ namespace Locus.Storage
         /// Default: 10 seconds.
         /// </summary>
         public TimeSpan InitialDelay { get; set; } = TimeSpan.FromSeconds(10);
+
+        /// <summary>
+        /// Validates the orphan recovery option values.
+        /// Negative intervals are rejected because the hosted recovery service cannot schedule them
+        /// and would stop the host on its first tick.
+        /// </summary>
+        /// <exception cref="InvalidOperationException">Thrown when an interval is negative.</exception>
+        public void Validate()
+        {
+            if (RecoveryInterval <= TimeSpan.Zero)
+            {
+                throw new InvalidOperationException(
+                    "OrphanRecoveryOptions.RecoveryInterval must be greater than zero. Use a positive interval such as 00:15:00.");
+            }
+
+            if (InitialDelay < TimeSpan.Zero)
+            {
+                throw new InvalidOperationException(
+                    "OrphanRecoveryOptions.InitialDelay cannot be negative. Use TimeSpan.Zero to start immediately.");
+            }
+        }
     }
 }

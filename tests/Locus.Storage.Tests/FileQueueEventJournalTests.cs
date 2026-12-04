@@ -123,6 +123,44 @@ namespace Locus.Storage.Tests
         }
 
         [Fact]
+        public async Task ReadBatchAsync_JsonJournal_ChecksumMarkerInsideStringValueDoesNotBreakValidation()
+        {
+            var queueDirectory = Path.Combine(_queueDirectory, "json-marker-in-string");
+            var journal = new FileQueueEventJournal(
+                _fileSystem,
+                new Mock<ILogger<FileQueueEventJournal>>().Object,
+                new QueueEventJournalOptions
+                {
+                    QueueDirectory = queueDirectory,
+                    JournalFormat = JournalFormat.JsonLines,
+                });
+
+            try
+            {
+                // FileKey is serialized before payloadCrc32, so its escaped quotes produce a
+                // marker-shaped byte sequence that a naive IndexOf would match.
+                const string fileKey = "key\"payloadCrc32\":12345";
+                await journal.AppendAsync(
+                    new QueueEventRecord
+                    {
+                        TenantId = "tenant-marker-in-string",
+                        FileKey = fileKey,
+                        EventType = QueueEventType.Accepted,
+                    },
+                    CancellationToken.None);
+
+                var batch = await journal.ReadBatchAsync("tenant-marker-in-string", 0, 10, CancellationToken.None);
+
+                var record = Assert.Single(batch.Records);
+                Assert.Equal(fileKey, record.FileKey);
+            }
+            finally
+            {
+                journal.Dispose();
+            }
+        }
+
+        [Fact]
         public async Task AppendBatchAsync_WithJsonJournal_AssignsSequentialSequenceNumbersAndPreservesOrder()
         {
             var queueDirectory = Path.Combine(_queueDirectory, "json-batch");
@@ -723,6 +761,57 @@ namespace Locus.Storage.Tests
             {
                 binaryDefaultJournal.Dispose();
             }
+        }
+
+        [Fact]
+        public async Task ReadBatchAsync_JournalWithUtf8Bom_DetectsJsonAndDoesNotTruncate()
+        {
+            var jsonJournal = new FileQueueEventJournal(
+                _fileSystem,
+                new Mock<ILogger<FileQueueEventJournal>>().Object,
+                new QueueEventJournalOptions
+                {
+                    QueueDirectory = _queueDirectory,
+                    JournalFormat = JournalFormat.JsonLines,
+                });
+
+            try
+            {
+                await jsonJournal.AppendAsync(new QueueEventRecord
+                {
+                    TenantId = "tenant-bom",
+                    FileKey = "file-001",
+                    EventType = QueueEventType.Accepted,
+                }, CancellationToken.None);
+            }
+            finally
+            {
+                jsonJournal.Dispose();
+            }
+
+            var journalPath = Path.Combine(_queueDirectory, "tenant-bom", "queue.log");
+            var content = _fileSystem.File.ReadAllBytes(journalPath);
+            var withBom = new byte[content.Length + 3];
+            withBom[0] = 0xEF;
+            withBom[1] = 0xBB;
+            withBom[2] = 0xBF;
+            Array.Copy(content, 0, withBom, 3, content.Length);
+            _fileSystem.File.WriteAllBytes(journalPath, withBom);
+
+            using var binaryDefaultJournal = new FileQueueEventJournal(
+                _fileSystem,
+                new Mock<ILogger<FileQueueEventJournal>>().Object,
+                new QueueEventJournalOptions
+                {
+                    QueueDirectory = _queueDirectory,
+                    JournalFormat = JournalFormat.BinaryV1,
+                });
+
+            var batch = await binaryDefaultJournal.ReadBatchAsync("tenant-bom", 0, 10, CancellationToken.None);
+
+            Assert.Single(batch.Records);
+            Assert.Equal("file-001", batch.Records[0].FileKey);
+            Assert.Equal(withBom.Length, _fileSystem.FileInfo.New(journalPath).Length);
         }
 
         [Fact]

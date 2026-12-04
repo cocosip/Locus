@@ -39,11 +39,14 @@ namespace Locus.Storage
         // Cache a writable-volume snapshot and refresh periodically.
         // Selection then uses power-of-two choices to avoid pinning traffic to one volume.
         private volatile IStorageVolume[] _cachedWritableVolumes = Array.Empty<IStorageVolume>();
+        private readonly ManualResetEventSlim _volumeSnapshotPublished = new(false);
+        private volatile bool _disposed;
         private long _lastVolumeSnapshotTicks;
         private int _volumeSelectionCounter;
         // Singleflight guard: only the CAS winner rebuilds the snapshot; losers reuse the stale cache.
         private int _volumeSnapshotRefreshInProgress;
         private static readonly long VolumeSnapshotRefreshTicks = Stopwatch.Frequency; // 1 second
+        private const int VolumeSnapshotPublishWaitMilliseconds = 250;
         private static readonly long CapacitySnapshotRefreshTicks = Stopwatch.Frequency; // 1 second
         private long _lastCapacitySnapshotTicks;
         private long _cachedTotalCapacity;
@@ -527,7 +530,7 @@ namespace Locus.Storage
                 {
                     try
                     {
-                        await DeleteWrittenFileAsync(volume, physicalPath).ConfigureAwait(false);
+                        await DeleteWrittenFileAsync(volume!, physicalPath).ConfigureAwait(false);
                         rollbackQuota = true;
                         fileWritten = false;
                         if (physicalWriteSucceeded)
@@ -1111,6 +1114,11 @@ namespace Locus.Storage
 
         private IStorageVolume[] GetWritableVolumeSnapshot(long nowTicks, long? requiredBytes = null)
         {
+            // Calls after disposal cannot observe a new snapshot; return the last cache instead of
+            // waiting on the disposed publish event or probing disposed volumes.
+            if (_disposed)
+                return FilterWritableVolumesByRequiredSpace(_cachedWritableVolumes, requiredBytes);
+
             var cached = _cachedWritableVolumes;
             var lastRefresh = Interlocked.Read(ref _lastVolumeSnapshotTicks);
 
@@ -1121,22 +1129,60 @@ namespace Locus.Storage
             // Concurrent callers return the slightly stale cached value, which is acceptable since
             // the snapshot is refreshed at most every VolumeSnapshotRefreshTicks (1 s) anyway.
             if (Interlocked.CompareExchange(ref _volumeSnapshotRefreshInProgress, 1, 0) != 0)
+            {
+                // Before the first snapshot is published there is nothing stale to fall back on;
+                // returning the empty placeholder would reject a legitimate write as "no volumes".
+                if (cached.Length == 0)
+                {
+                    // Let the winner publish instead of probing every volume from every loser.
+                    if (!_disposed)
+                    {
+                        try
+                        {
+                            _volumeSnapshotPublished.Wait(VolumeSnapshotPublishWaitMilliseconds);
+                        }
+                        catch (ObjectDisposedException)
+                        {
+                            // Disposal raced the wait; fall back to the last published cache.
+                        }
+                    }
+
+                    cached = _cachedWritableVolumes;
+                    if (cached.Length == 0 && !_disposed)
+                        cached = BuildWritableVolumeSnapshot();
+                }
+
                 return FilterWritableVolumesByRequiredSpace(cached, requiredBytes);
+            }
 
             try
             {
-                var refreshed = _volumes.Values
-                    .Where(v => ProbeVolumeHealth(v) && v.AvailableSpace > 0)
-                    .ToArray();
+                var refreshed = BuildWritableVolumeSnapshot();
 
                 _cachedWritableVolumes = refreshed;
                 Interlocked.Exchange(ref _lastVolumeSnapshotTicks, nowTicks);
+                try
+                {
+                    _volumeSnapshotPublished.Set();
+                }
+                catch (ObjectDisposedException)
+                {
+                    // Disposal raced the publish; the caller still gets the refreshed snapshot.
+                }
+
                 return FilterWritableVolumesByRequiredSpace(refreshed, requiredBytes);
             }
             finally
             {
                 Volatile.Write(ref _volumeSnapshotRefreshInProgress, 0);
             }
+        }
+
+        private IStorageVolume[] BuildWritableVolumeSnapshot()
+        {
+            return _volumes.Values
+                .Where(v => ProbeVolumeHealth(v) && v.AvailableSpace > 0)
+                .ToArray();
         }
 
         private static IStorageVolume[] FilterWritableVolumesByRequiredSpace(IStorageVolume[] volumes, long? requiredBytes)
@@ -1543,13 +1589,9 @@ namespace Locus.Storage
             }
         }
 
-        private static Task DeleteWrittenFileAsync(IStorageVolume? volume, string physicalPath)
+        private static Task DeleteWrittenFileAsync(IStorageVolume volume, string physicalPath)
         {
-            if (volume != null)
-                return volume.DeleteAsync(physicalPath, default);
-
-            File.Delete(physicalPath);
-            return Task.CompletedTask;
+            return volume.DeleteAsync(physicalPath, default);
         }
 
         /// <summary>
@@ -1668,12 +1710,14 @@ namespace Locus.Storage
         /// <inheritdoc/>
         public void Dispose()
         {
+            _disposed = true;
             foreach (var guard in _completionGuards)
                 guard.Dispose();
             foreach (var guard in _idempotentWriteGuards)
                 guard.Dispose();
             foreach (var guard in _importIndexInitializationGuards)
                 guard.Dispose();
+            _volumeSnapshotPublished.Dispose();
         }
     }
 }

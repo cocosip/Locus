@@ -25,6 +25,8 @@ namespace Locus.FileSystem
         private readonly string _mountPath;
         private readonly string _mountPathWithTrailingSeparator;
         private readonly string _volumeId;
+        // Reused on every write so the histogram/counter path never allocates a tag array.
+        private readonly KeyValuePair<string, object?>[] _writeMetricTags;
         private readonly int _shardingDepth;
         private readonly StringComparison _pathComparison;
         private readonly int _writeBufferSize;
@@ -144,6 +146,7 @@ namespace Locus.FileSystem
                 throw new ArgumentException("Known directory cache size must be greater than zero", nameof(knownDirectoryCacheMaxEntries));
 
             _volumeId = volumeId;
+            _writeMetricTags = new[] { new KeyValuePair<string, object?>("volume_id", volumeId) };
             _mountPath = _fileSystem.Path.GetFullPath(mountPath);
             _mountPathWithTrailingSeparator = _mountPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
             _shardingDepth = shardingDepth;
@@ -1072,9 +1075,7 @@ namespace Locus.FileSystem
             if (usesSynchronousSeekableFileWritePath)
                 Interlocked.Increment(ref _observedSynchronousSeekableFileWriteCount);
 
-            LocalFileSystemVolumeMetrics.RecordWrite(
-                _volumeId,
-                remainingBytes);
+            LocalFileSystemVolumeMetrics.RecordWrite(_writeMetricTags, remainingBytes);
         }
 
         private async Task EnsureDirectoryTrackedAsync(string directory, CancellationToken ct)
@@ -1416,4 +1417,3 @@ namespace Locus.FileSystem
         }
     }
 }
-

@@ -63,6 +63,19 @@ when; they are not labeled by journal `format` or by detection `stage`.
   - Meaning: number of records quarantined to the dead-letter file after exhausting the retry budget
   - Emitted when: a record still fails after record-by-record replay and is quarantined
 
+### Throughput
+
+- `locus.queue_journal.append.batch.count`
+  - Meaning: number of append batches written to a tenant journal
+- `locus.queue_journal.append.bytes`
+  - Meaning: bytes written per append batch
+- `locus.queue_journal.append.duration`
+  - Meaning: append batch latency in milliseconds
+- `locus.queue_journal.flush.count`
+  - Meaning: number of append-stream flushes, i.e. fsync operations
+- `locus.queue_journal.flush.duration`
+  - Meaning: flush latency in milliseconds
+
 ## Projection Dead Letter
 
 Once a batch fails `MaxProjectionAttemptsPerRecord` times in a row, the projector replays that batch one

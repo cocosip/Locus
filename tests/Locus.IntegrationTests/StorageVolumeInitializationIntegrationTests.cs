@@ -59,15 +59,21 @@ namespace Locus.IntegrationTests
             ServiceProvider? serviceProvider = null;
             try
             {
+                // A mount path that is a regular file fails at initialization time, which exercises
+                // the same "one volume fails, the rest still mount" behavior as an unknown type
+                // (the latter is now rejected earlier by LocusOptions validation).
+                var failingMountPath = Path.Combine(root, "volume-bad");
+                File.WriteAllText(failingMountPath, "not a directory");
+
                 serviceProvider = BuildServiceProvider(root, builder =>
                 {
-                    // An unsupported volume type fails immediately. Because every mount is dispatched
+                    // The failing mount cannot create its directory. Because every mount is dispatched
                     // before the first one is awaited, the healthy volumes must still end up mounted.
                     builder.AddVolume(volume =>
                     {
                         volume.VolumeId = "vol-bad";
-                        volume.MountPath = Path.Combine(root, "volume-bad");
-                        volume.VolumeType = "UnsupportedStore";
+                        volume.MountPath = failingMountPath;
+                        volume.VolumeType = "LocalFileSystem";
                         volume.InitialDelayMs = 0;
                         volume.HealthCheckDelayMs = 0;
                     });

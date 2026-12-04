@@ -73,6 +73,75 @@ namespace Locus.Storage.Tests
         }
 
         [Fact]
+        public async Task ConcurrentUpdates_OnSameWatcher_LeaveReadableConfiguration()
+        {
+            var tenantId = "tenant-001";
+            var watchPath = @"C:\watch";
+            _fileSystem.Directory.CreateDirectory(watchPath);
+
+            var mockTenant = new Mock<ITenantContext>();
+            mockTenant.Setup(t => t.TenantId).Returns(tenantId);
+            mockTenant.Setup(t => t.Status).Returns(TenantStatus.Enabled);
+            _tenantManager.Setup(m => m.GetTenantAsync(tenantId, It.IsAny<CancellationToken>()))
+                .ReturnsAsync(mockTenant.Object);
+
+            var config = new FileWatcherConfiguration
+            {
+                WatcherId = "watcher-concurrent",
+                TenantId = tenantId,
+                WatchPath = watchPath,
+                Enabled = true,
+                MultiTenantMode = false,
+            };
+            await _fileWatcher.RegisterWatcherAsync(config, CancellationToken.None);
+
+            await Task.WhenAll(Enumerable.Range(0, 8).Select(index =>
+                _fileWatcher.UpdateWatcherAsync(new FileWatcherConfiguration
+                {
+                    WatcherId = config.WatcherId,
+                    TenantId = tenantId,
+                    WatchPath = watchPath,
+                    Enabled = index % 2 == 0,
+                    MultiTenantMode = false,
+                }, CancellationToken.None)));
+
+            // Serialized mutations must leave a complete, parseable configuration behind.
+            var stored = await _fileWatcher.GetWatcherAsync(config.WatcherId, CancellationToken.None);
+            Assert.NotNull(stored);
+            Assert.Equal(config.WatcherId, stored!.WatcherId);
+        }
+
+        [Fact]
+        public async Task RemoveThenRegisterWatcherAsync_SameWatcherId_RecreatesConfiguration()
+        {
+            var tenantId = "tenant-001";
+            var watchPath = @"C:\watch";
+            _fileSystem.Directory.CreateDirectory(watchPath);
+
+            var mockTenant = new Mock<ITenantContext>();
+            mockTenant.Setup(t => t.TenantId).Returns(tenantId);
+            mockTenant.Setup(t => t.Status).Returns(TenantStatus.Enabled);
+            _tenantManager.Setup(m => m.GetTenantAsync(tenantId, It.IsAny<CancellationToken>()))
+                .ReturnsAsync(mockTenant.Object);
+
+            var create = new FileWatcherConfiguration
+            {
+                WatcherId = "watcher-reused-id",
+                TenantId = tenantId,
+                WatchPath = watchPath,
+                Enabled = true,
+                MultiTenantMode = false,
+            };
+
+            await _fileWatcher.RegisterWatcherAsync(create, CancellationToken.None);
+            await _fileWatcher.RemoveWatcherAsync(create.WatcherId, CancellationToken.None);
+            await _fileWatcher.RegisterWatcherAsync(create, CancellationToken.None);
+
+            var stored = await _fileWatcher.GetWatcherAsync(create.WatcherId, CancellationToken.None);
+            Assert.NotNull(stored);
+        }
+
+        [Fact]
         public async Task RegisterWatcherAsync_ThrowsWhenTenantNotFound()
         {
             // Arrange

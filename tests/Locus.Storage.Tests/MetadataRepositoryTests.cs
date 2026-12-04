@@ -282,9 +282,27 @@ namespace Locus.Storage.Tests
             Assert.Contains(tenantA, first);
 
             _fileSystem.Directory.CreateDirectory(Path.Combine(_metadataDir, tenantB));
-            await Task.Delay(1100);
 
-            var second = (await _repository.GetAllTenantIdsAsync(CancellationToken.None)).ToList();
+            // The tenant-directory snapshot is cached for one second; poll it instead of assuming
+            // a fixed sleep is long enough to cover the refresh window.
+            var deadline = DateTime.UtcNow.AddSeconds(5);
+            List<string> second;
+            while (true)
+            {
+                second = (await _repository.GetAllTenantIdsAsync(CancellationToken.None)).ToList();
+                if (second.Contains(tenantB))
+                    break;
+
+                if (DateTime.UtcNow >= deadline)
+                {
+                    throw new TimeoutException(
+                        $"Tenant '{tenantB}' did not appear in the tenant-directory snapshot within 5s; " +
+                        "the cached directory listing did not refresh.");
+                }
+
+                await Task.Delay(25);
+            }
+
             Assert.Contains(tenantB, second);
         }
 
@@ -345,18 +363,18 @@ namespace Locus.Storage.Tests
 
             var second = Task.Run(() => repository.GetAsync(tenantId, "file-001", CancellationToken.None));
 
-            try
-            {
-                for (var i = 0; i < 20 && repository.OpenCallCount <= 2; i++)
-                    await Task.Delay(50);
+            // Recovery is still parked inside the first Lazy factory, so the second caller must wait
+            // on the same per-tenant database gate instead of publishing a competing Lazy.
+            Assert.False(second.IsCompleted);
 
-                Assert.Equal(2, repository.OpenCallCount);
-            }
-            finally
-            {
-                repository.AllowRecoveryOpen();
-                await Task.WhenAll(first, second);
-            }
+            // Releasing recovery lets both callers run to completion. The expected open count is
+            // three: the injected failure, the recovery open, and the retry after the rebuild.
+            // A competing Lazy published during the factory would open a fourth connection.
+            repository.AllowRecoveryOpen();
+
+            Assert.Null(await first);
+            Assert.Null(await second);
+            Assert.Equal(3, repository.OpenCallCount);
         }
 
         [Fact]
@@ -1101,16 +1119,22 @@ namespace Locus.Storage.Tests
             try
             {
                 var metadata = CreateMetadata("coalesce-file", FileProcessingStatus.Pending);
-                for (int i = 0; i < 10_000; i++)
+                var deadline = DateTime.UtcNow.AddSeconds(5);
+                for (var attempt = 0;
+                     attempt < 500
+                     && DateTime.UtcNow < deadline
+                     && GetPrivateIntField(saturatedRepo, "_coalescedLogCounter") == 0;
+                     attempt++)
                 {
-                    metadata.RetryCount = i;
+                    metadata.RetryCount = attempt;
                     await saturatedRepo.AddOrUpdateAsync(metadata.Clone(), CancellationToken.None);
                 }
 
-                await Task.Delay(300);
                 var coalesceLogCounter = GetPrivateIntField(saturatedRepo, "_coalescedLogCounter");
                 var coalescedDepth = GetPrivateIntField(saturatedRepo, "_coalescedDepth");
-                Assert.True(coalesceLogCounter > 0 || coalescedDepth > 0);
+                Assert.True(
+                    coalesceLogCounter > 0 || coalescedDepth > 0,
+                    "The saturated persistence queue never coalesced a write.");
             }
             finally
             {
@@ -1654,6 +1678,23 @@ namespace Locus.Storage.Tests
 
             Assert.Contains(rows, m => m.FileKey == "pending-list");
             Assert.Contains(rows, m => m.FileKey == "completed-list");
+        }
+
+        [Fact]
+        public async Task GetAllAsync_IncludesColdRowsAcrossTenants()
+        {
+            var tenantId = "tenant-all-cold";
+            var completed = CreateMetadata("completed-all", FileProcessingStatus.Completed, tenantId);
+            completed.CompletedAt = DateTime.UtcNow.AddMinutes(-10);
+            await _repository.AddOrUpdateAsync(completed, CancellationToken.None);
+            await _repository.AddOrUpdateAsync(
+                CreateMetadata("pending-all", FileProcessingStatus.Pending, tenantId),
+                CancellationToken.None);
+
+            var rows = (await _repository.GetAllAsync(CancellationToken.None)).ToList();
+
+            Assert.Contains(rows, m => m.TenantId == tenantId && m.FileKey == "completed-all");
+            Assert.Contains(rows, m => m.TenantId == tenantId && m.FileKey == "pending-all");
         }
 
         [Fact]

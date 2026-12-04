@@ -40,11 +40,13 @@ namespace Locus
 
             try
             {
-                // 1. Set global default quota
-                if (_options.DefaultTenantQuota >= 0)
+                // 1. Set global default quota. An unset (null) value leaves the persisted global
+                // limit untouched; 0 explicitly means unlimited.
+                if (_options.DefaultTenantQuota.HasValue)
                 {
-                    await _tenantQuotaManager.SetGlobalLimitAsync(_options.DefaultTenantQuota, cancellationToken);
-                    _logger.LogInformation("Set global tenant quota to {Quota} files (0 = unlimited)", _options.DefaultTenantQuota);
+                    var globalQuota = _options.DefaultTenantQuota.Value;
+                    await _tenantQuotaManager.SetGlobalLimitAsync(globalQuota, cancellationToken);
+                    _logger.LogInformation("Set global tenant quota to {Quota} files (0 = unlimited)", globalQuota);
                 }
 
                 // 2. Initialize pre-configured tenants

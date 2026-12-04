@@ -4,7 +4,6 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.IO.Abstractions;
-using System.Linq;
 using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
@@ -374,7 +373,8 @@ namespace Locus.Benchmarks
     [SimpleJob(warmupCount: 1, iterationCount: 5)]
     public class FileWatcherPrunePressureBenchmarks : IDisposable
     {
-        private const int MaxImportedFilesCacheSize = 50_000;
+        // Mirrors FileWatcher.MaxImportedFilesCacheSize — the threshold that arms the prune path.
+        private const int MaxImportedFilesCacheSize = 10_000;
 
         private IFileSystem _fileSystem = null!;
         private Mock<IStoragePool> _storagePool = null!;
@@ -386,6 +386,7 @@ namespace Locus.Benchmarks
         private string _configDirectory = string.Empty;
         private int _fileKeyCounter;
         private FieldInfo _importedFilesField = null!;
+        private FieldInfo _importedFilesCountField = null!;
 
         [Params(60_000, 120_000)]
         public int ExistingImportedEntries;
@@ -404,6 +405,8 @@ namespace Locus.Benchmarks
 
             _importedFilesField = typeof(FileWatcher).GetField("_importedFiles", BindingFlags.Instance | BindingFlags.NonPublic)
                 ?? throw new InvalidOperationException("_importedFiles field not found.");
+            _importedFilesCountField = typeof(FileWatcher).GetField("_importedFilesCount", BindingFlags.Instance | BindingFlags.NonPublic)
+                ?? throw new InvalidOperationException("_importedFilesCount field not found.");
         }
 
         [IterationSetup]
@@ -492,6 +495,10 @@ namespace Locus.Benchmarks
                 var stalePath = Path.Combine(_rootDirectory, "stale", $"stale-{i:D7}.dcm");
                 importedFiles.TryAdd(stalePath, $"stale-key-{i:D7}");
             }
+
+            // The prune path keys off the O(1) counter, not the dictionary, so seed it too;
+            // otherwise TryPruneStaleImportedEntries returns immediately and nothing is pruned.
+            _importedFilesCountField.SetValue(fileWatcher, seedCount);
         }
     }
 

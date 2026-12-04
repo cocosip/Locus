@@ -81,6 +81,40 @@ namespace Locus
             if (options == null)
                 throw new ArgumentNullException(nameof(options));
 
+            if (services.Any(d => d.ServiceType == typeof(LocusRegistrationMarker)))
+                throw new InvalidOperationException("AddLocus has already been called for this service collection; register Locus once.");
+
+            // Mark first and roll the registration back if anything below throws, so a failed
+            // AddLocus call does not leave half-registered services behind for a retry.
+            var initialCount = services.Count;
+            services.AddSingleton<LocusRegistrationMarker>();
+
+            try
+            {
+                return AddLocusCore(services, options);
+            }
+            catch
+            {
+                RemoveDescriptorsAddedAfter(services, initialCount);
+                throw;
+            }
+        }
+
+        private static void RemoveDescriptorsAddedAfter(IServiceCollection services, int count)
+        {
+            try
+            {
+                while (services.Count > count)
+                    services.RemoveAt(services.Count - 1);
+            }
+            catch (NotSupportedException)
+            {
+                // Registration is already failing; a read-only custom collection cannot be rolled back.
+            }
+        }
+
+        private static IServiceCollection AddLocusCore(IServiceCollection services, LocusOptions options)
+        {
             // Validate options
             if (options.Volumes.Count == 0)
                 throw new InvalidOperationException("At least one storage volume must be configured");
@@ -95,17 +129,22 @@ namespace Locus
                 tenant.Validate();
             }
 
+#pragma warning disable CS0618 // Backward-compatible alias, still honored when the new key is unset.
             if (options.PersistenceDrainBatchSize != MetadataRepositoryOptions.DefaultDrainBatchSize
                 && options.MetadataRepository.DrainBatchSize == MetadataRepositoryOptions.DefaultDrainBatchSize)
             {
                 options.MetadataRepository.DrainBatchSize = options.PersistenceDrainBatchSize;
             }
+#pragma warning restore CS0618
 
+            options.Validate();
             options.MetadataRepository.Validate();
             options.StoragePool.Validate();
             options.QueueEventJournal.Validate();
             options.Statistics.Validate();
             options.SourceCleanup.Validate();
+            options.CleanupOptions.Validate();
+            options.OrphanRecoveryOptions.Validate();
 
             // Register file system abstraction
             // TryAdd keeps a host-provided IFileSystem (for example a test double) instead of
@@ -276,6 +315,21 @@ namespace Locus
                     logger,
                     configurationRoot,
                     options.FileWatcherOptions);
+            });
+            services.AddSingleton<IFileWatcherAutoManager>(sp =>
+            {
+                var fileSystem = sp.GetRequiredService<IFileSystem>();
+                var locusOptions = sp.GetRequiredService<LocusOptions>();
+                var configurationRoot = fileSystem.Path.Combine(
+                    locusOptions.FileWatcherConfigurationDirectory,
+                    "auto-manager");
+
+                return new FileWatcherAutoManager(
+                    fileSystem,
+                    sp.GetRequiredService<IFileWatcher>(),
+                    sp.GetRequiredService<ITenantManager>(),
+                    sp.GetRequiredService<ILogger<FileWatcherAutoManager>>(),
+                    configurationRoot);
             });
 
             // Register file scheduler
@@ -559,5 +613,12 @@ namespace Locus
 
             return services;
         }
+    }
+
+    /// <summary>
+    /// Marker service type used to detect a second <see cref="ServiceCollectionExtensions.AddLocus(IServiceCollection, LocusOptions)"/> call.
+    /// </summary>
+    internal sealed class LocusRegistrationMarker
+    {
     }
 }

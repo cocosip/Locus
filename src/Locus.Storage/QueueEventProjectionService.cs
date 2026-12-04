@@ -1244,70 +1244,7 @@ namespace Locus.Storage
 
         private bool TryConfirmPhysicalFileExists(string physicalPath, out bool physicalFileExists)
         {
-            physicalFileExists = false;
-
-            if (_fileSystem.File.Exists(physicalPath))
-            {
-                try
-                {
-                    using (var stream = _fileSystem.File.Open(
-                        physicalPath,
-                        FileMode.Open,
-                        FileAccess.Read,
-                        FileShare.ReadWrite | FileShare.Delete))
-                    {
-                    }
-
-                    physicalFileExists = true;
-                    return true;
-                }
-                catch (FileNotFoundException)
-                {
-                    return true;
-                }
-                catch (DirectoryNotFoundException)
-                {
-                    return true;
-                }
-                catch (UnauthorizedAccessException)
-                {
-                    return false;
-                }
-                catch (IOException)
-                {
-                    return false;
-                }
-            }
-
-            try
-            {
-                using (var stream = _fileSystem.File.Open(
-                    physicalPath,
-                    FileMode.Open,
-                    FileAccess.Read,
-                    FileShare.ReadWrite | FileShare.Delete))
-                {
-                }
-
-                physicalFileExists = true;
-                return true;
-            }
-            catch (FileNotFoundException)
-            {
-                return true;
-            }
-            catch (DirectoryNotFoundException)
-            {
-                return true;
-            }
-            catch (UnauthorizedAccessException)
-            {
-                return false;
-            }
-            catch (IOException)
-            {
-                return false;
-            }
+            return PhysicalFileProbe.TryConfirm(_fileSystem, physicalPath, out physicalFileExists);
         }
 
         private static FileMetadata BuildMetadata(QueueEventRecord record, FileProcessingStatus fallbackStatus)
@@ -1510,20 +1447,6 @@ namespace Locus.Storage
                 return true;
             }
 
-            var eventAvailableForProcessingAt = record.AvailableForProcessingAtUtc ?? record.OccurredAtUtc;
-            if (existing.Status == FileProcessingStatus.Pending
-                && !existing.ProcessingStartTime.HasValue
-                && existing.AvailableForProcessingAt.HasValue
-                && existing.AvailableForProcessingAt.Value >= eventAvailableForProcessingAt)
-            {
-                _logger.LogDebug(
-                    "Skipping duplicate/stale ProcessingTimedOut projection for file {FileKey}: existing pending-at {ExistingPendingAt} >= event pending-at {EventPendingAt}",
-                    existing.FileKey,
-                    existing.AvailableForProcessingAt.Value,
-                    eventAvailableForProcessingAt);
-                return true;
-            }
-
             return false;
         }
 
@@ -1550,7 +1473,7 @@ namespace Locus.Storage
             }
             else
             {
-                using (var stream = _fileSystem.File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read))
+                using (var stream = _fileSystem.File.Open(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
                 {
                     cursor = await JsonSerializer.DeserializeAsync<ProjectionCursor>(stream, JsonOptions, ct).ConfigureAwait(false)
                         ?? new ProjectionCursor();
@@ -1616,7 +1539,7 @@ namespace Locus.Storage
                 await DurableFileWrite.FlushToDiskAsync(stream, ct).ConfigureAwait(false);
             }
 
-            ReplaceFileAtomically(tempPath, path);
+            await ReplaceFileAtomicallyAsync(tempPath, path, ct).ConfigureAwait(false);
             CacheCursorState(tenantId, cursor, markPersisted: true);
         }
 
@@ -1815,7 +1738,7 @@ namespace Locus.Storage
                 await DurableFileWrite.FlushToDiskAsync(stream, ct).ConfigureAwait(false);
             }
 
-            ReplaceFileAtomically(tempPath, snapshotPath);
+            await ReplaceFileAtomicallyAsync(tempPath, snapshotPath, ct).ConfigureAwait(false);
         }
 
         private async Task<long?> TryRestoreSnapshotAsync(string tenantId, CancellationToken ct)
@@ -1852,7 +1775,7 @@ namespace Locus.Storage
 
             try
             {
-                using (var stream = _fileSystem.File.Open(snapshotPath, FileMode.Open, FileAccess.Read, FileShare.Read))
+                using (var stream = _fileSystem.File.Open(snapshotPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
                 {
                     var snapshot = await JsonSerializer.DeserializeAsync<ProjectionSnapshot>(stream, JsonOptions, ct).ConfigureAwait(false);
                     if (snapshot == null || !string.Equals(snapshot.TenantId, tenantId, StringComparison.Ordinal))
@@ -2046,15 +1969,32 @@ namespace Locus.Storage
             return quota.MaxCount > 0;
         }
 
-        private void ReplaceFileAtomically(string tempPath, string destinationPath)
+        private async Task ReplaceFileAtomicallyAsync(string tempPath, string destinationPath, CancellationToken ct)
         {
-            if (_fileSystem.File.Exists(destinationPath))
+            // Readers may still hold the previous file with FileShare.Delete while the replace is
+            // attempted; retry briefly instead of surfacing a transient IOException to the caller.
+            const int maxAttempts = 5;
+            for (var attempt = 1; ; attempt++)
             {
-                _fileSystem.File.Replace(tempPath, destinationPath, null);
-                return;
+                try
+                {
+                    if (_fileSystem.File.Exists(destinationPath))
+                        _fileSystem.File.Replace(tempPath, destinationPath, null);
+                    else
+                        _fileSystem.File.Move(tempPath, destinationPath);
+                    return;
+                }
+                catch (IOException ex) when (attempt < maxAttempts)
+                {
+                    _logger.LogDebug(
+                        ex,
+                        "Retrying atomic replace of {DestinationPath} (attempt {Attempt}/{MaxAttempts})",
+                        destinationPath,
+                        attempt,
+                        maxAttempts);
+                    await Task.Delay(TimeSpan.FromMilliseconds(20 * attempt), ct).ConfigureAwait(false);
+                }
             }
-
-            _fileSystem.File.Move(tempPath, destinationPath);
         }
 
         private async Task<bool> ApplyAcceptedTenantProjectionAsync(string tenantId, CancellationToken ct)

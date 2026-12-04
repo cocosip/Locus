@@ -64,15 +64,6 @@ namespace Locus.Storage
 
         public int WrittenCount { get; private set; }
 
-        public ReadOnlySpan<byte> WrittenSpan
-        {
-            get
-            {
-                var buffer = _buffer ?? throw new ObjectDisposedException(nameof(PooledByteBufferWriter));
-                return buffer.AsSpan(0, WrittenCount);
-            }
-        }
-
         public void Advance(int count)
         {
             if (count < 0)
@@ -97,22 +88,10 @@ namespace Locus.Storage
             return _buffer!.AsSpan(WrittenCount);
         }
 
-        public void Clear()
-        {
-            WrittenCount = 0;
-        }
-
         public void Write(ReadOnlySpan<byte> source)
         {
             source.CopyTo(GetSpan(source.Length));
             Advance(source.Length);
-        }
-
-        public void WriteByte(byte value)
-        {
-            var span = GetSpan(1);
-            span[0] = value;
-            Advance(1);
         }
 
         public QueueEventJournalBatchBuffer DetachBuffer()

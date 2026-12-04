@@ -26,9 +26,9 @@ namespace Locus.Benchmarks
     [SimpleJob(warmupCount: 3, iterationCount: 5)]
     public class MetadataRepositoryBenchmarks : IDisposable
     {
-        private IFileSystem _fileSystem;
-        private MetadataRepository _repository;
-        private string _testDirectory;
+        private IFileSystem _fileSystem = null!;
+        private MetadataRepository _repository = null!;
+        private string _testDirectory = null!;
         private readonly string _tenantId = "benchmark-tenant";
         private int _fileCounter;
 

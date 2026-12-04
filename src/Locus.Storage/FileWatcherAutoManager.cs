@@ -9,6 +9,7 @@ using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using Locus.Core.Abstractions;
+using Locus.Core.IO;
 using Locus.Core.Models;
 using Microsoft.Extensions.Logging;
 
@@ -306,9 +307,37 @@ namespace Locus.Storage
         {
             var configPath = GetRootConfigurationPath();
 
-            using (var stream = _fileSystem.File.Create(configPath))
+            // Serialize to a temporary file first: an interrupted write (cancellation or crash) must
+            // not leave an empty or truncated root configuration behind, which the next start would
+            // have to treat as corrupt.
+            var tempPath = configPath + ".tmp." + Guid.NewGuid().ToString("N");
+
+            try
             {
-                await JsonSerializer.SerializeAsync(stream, config, JsonOptions, ct);
+                using (var stream = _fileSystem.File.Create(tempPath))
+                {
+                    await JsonSerializer.SerializeAsync(stream, config, JsonOptions, ct);
+                    await DurableFileWrite.FlushToDiskAsync(stream, ct).ConfigureAwait(false);
+                }
+
+                if (_fileSystem.File.Exists(configPath))
+                    _fileSystem.File.Replace(tempPath, configPath, null);
+                else
+                    _fileSystem.File.Move(tempPath, configPath);
+            }
+            catch
+            {
+                try
+                {
+                    if (_fileSystem.File.Exists(tempPath))
+                        _fileSystem.File.Delete(tempPath);
+                }
+                catch
+                {
+                    // Best-effort cleanup only.
+                }
+
+                throw;
             }
         }
 

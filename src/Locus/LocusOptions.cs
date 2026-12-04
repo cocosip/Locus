@@ -100,9 +100,10 @@ namespace Locus
         /// <summary>
         /// Gets or sets the default file count quota for all tenants.
         /// This is used as the global quota limit for tenants that don't have a specific quota set.
-        /// 0 = unlimited (default)
+        /// Null (default) = leave the persisted global limit untouched.
+        /// 0 = unlimited.
         /// </summary>
-        public int DefaultTenantQuota { get; set; } = 0;
+        public int? DefaultTenantQuota { get; set; }
 
         /// <summary>
         /// Gets the list of file watcher configurations.
@@ -159,9 +160,77 @@ namespace Locus
 
         /// <summary>
         /// Backward-compatible alias for MetadataRepository.DrainBatchSize.
-        /// Prefer using MetadataRepository.DrainBatchSize.
         /// </summary>
+        [Obsolete("Configure LocusOptions.MetadataRepository.DrainBatchSize instead.")]
         public int PersistenceDrainBatchSize { get; set; } = MetadataRepositoryOptions.DefaultDrainBatchSize;
+
+        /// <summary>
+        /// Validates the option values that are consumed during service registration.
+        /// </summary>
+        /// <exception cref="InvalidOperationException">Thrown when a required value is missing or invalid.</exception>
+        public void Validate()
+        {
+            if (string.IsNullOrWhiteSpace(MetadataDirectory))
+            {
+                throw new InvalidOperationException(
+                    "LocusOptions.MetadataDirectory cannot be empty. Set it to the directory that stores tenant metadata (for example \"./locus-metadata\").");
+            }
+
+            if (string.IsNullOrWhiteSpace(QuotaDirectory))
+            {
+                throw new InvalidOperationException(
+                    "LocusOptions.QuotaDirectory cannot be empty. Set it to the directory that stores quota databases (for example \"./locus-quota\").");
+            }
+
+            if (string.IsNullOrWhiteSpace(FileWatcherConfigurationDirectory))
+            {
+                throw new InvalidOperationException(
+                    "LocusOptions.FileWatcherConfigurationDirectory cannot be empty. Set it to the directory that stores file watcher configurations (for example \"./locus-watchers\").");
+            }
+
+            if (DefaultTenantQuota.HasValue && DefaultTenantQuota.Value < 0)
+            {
+                throw new InvalidOperationException(
+                    "LocusOptions.DefaultTenantQuota cannot be negative. Use 0 for unlimited, or leave it unset (null) to keep the persisted global limit.");
+            }
+
+            ValidateUniqueVolumes();
+        }
+
+        private void ValidateUniqueVolumes()
+        {
+            var volumeIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var mountPaths = new HashSet<string>(StringComparer.Ordinal);
+
+            foreach (var volume in Volumes)
+            {
+                var volumeId = (volume.VolumeId ?? string.Empty).Trim();
+                if (volumeId.Length == 0)
+                {
+                    throw new InvalidOperationException(
+                        "LocusOptions.Volumes contains a volume with an empty VolumeId. Give every volume a non-empty, unique VolumeId.");
+                }
+
+                if (!volumeIds.Add(volumeId))
+                {
+                    throw new InvalidOperationException(
+                        $"LocusOptions.Volumes contains duplicate VolumeId '{volumeId}'. VolumeId values must be unique (case-insensitive).");
+                }
+
+                var mountPath = (volume.MountPath ?? string.Empty).Trim();
+                if (mountPath.Length == 0)
+                {
+                    throw new InvalidOperationException(
+                        $"LocusOptions.Volumes entry '{volumeId}' has an empty MountPath. Set MountPath to the directory that backs the volume.");
+                }
+
+                if (!mountPaths.Add(mountPath))
+                {
+                    throw new InvalidOperationException(
+                        $"LocusOptions.Volumes contains duplicate MountPath '{mountPath}'. Each volume must mount a distinct path.");
+                }
+            }
+        }
     }
 
     /// <summary>
@@ -239,6 +308,16 @@ namespace Locus
 
             if (string.IsNullOrWhiteSpace(MountPath))
                 throw new InvalidOperationException("MountPath cannot be empty");
+
+            if (string.IsNullOrWhiteSpace(VolumeType))
+                throw new InvalidOperationException("VolumeType cannot be empty");
+
+            if (!string.Equals(VolumeType.Trim(), "LocalFileSystem", StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(VolumeType.Trim(), "local", StringComparison.OrdinalIgnoreCase))
+            {
+                throw new InvalidOperationException(
+                    $"VolumeType '{VolumeType}' is not supported. Supported values: LocalFileSystem, local.");
+            }
 
             if (ShardingDepth < 0 || ShardingDepth > 3)
                 throw new InvalidOperationException("ShardingDepth must be between 0 and 3");

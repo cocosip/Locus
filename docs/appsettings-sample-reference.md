@@ -39,7 +39,8 @@ When `LocusOptions` or any child `Options` structure it references changes, upda
     "QuotaDirectory": "./locus-quota",
 
     // FileWatcher runtime configuration directory. FileWatcherOptionsManager saves the watcher global options
-    // here.
+    // here, and FileWatcherAutoManager keeps the root auto-management configuration in the
+    // "auto-manager" subdirectory below it.
     "FileWatcherConfigurationDirectory": "./locus-watchers",
 
     // Source file post-processing queue. Before import, an Importing reservation is written first; after a
@@ -119,8 +120,10 @@ When `LocusOptions` or any child `Options` structure it references changes, upda
     // scenarios that explicitly allow dynamic tenants.
     "AutoCreateTenants": false,
 
-    // Global default tenant file count quota. Used when a tenant has no Quota configured. 0 means unlimited;
-    // greater than 0 means the maximum allowed number of files; negative values are not allowed.
+    // Global default tenant file count quota applied at startup. 0 means unlimited; greater than 0 means the
+    // maximum allowed number of files; negative values are rejected at startup. When the key is omitted (or
+    // bound as null), the persisted global quota is left untouched, so nesting this configuration under a
+    // shared appsettings file does not overwrite a limit that an operator changed at runtime.
     "DefaultTenantQuota": 1000000,
 
     "MetadataRepository": {
@@ -487,8 +490,8 @@ When `LocusOptions` or any child `Options` structure it references changes, upda
         // Whether to scan subdirectories recursively.
         "IncludeSubdirectories": true,
 
-        // Allowed file name patterns for import. Empty means all files; here it is limited to common image
-        // formats.
+        // Allowed file name patterns for import. Empty means all files; omitting the property defaults to
+        // "*" (all files, including extensionless ones). Here it is limited to common image formats.
         "FilePatterns": [
           "*.jpg",
           "*.jpeg",
@@ -598,7 +601,8 @@ When `LocusOptions` or any child `Options` structure it references changes, upda
       // Whether to run one recovery round right after startup.
       "RunOnStartup": true,
 
-      // Periodic orphan recovery scan interval.
+      // Periodic orphan recovery scan interval. Must be greater than zero; disable the scan with
+      // OrphanRecoveryOptions.Enabled=false instead of a zero interval.
       "RecoveryInterval": "00:15:00",
 
       // Wait time before the first recovery after startup, giving storage volume mounts and service
@@ -610,7 +614,8 @@ When `LocusOptions` or any child `Options` structure it references changes, upda
       // Whether to enable the background cleanup hosted service.
       "Enabled": true,
 
-      // Background cleanup main loop interval.
+      // Background cleanup main loop interval. Must be greater than zero; disable cleanup with
+      // CleanupOptions.Enabled=false instead of a zero interval.
       "CleanupInterval": "00:10:00",
 
       // Wait time before the first cleanup after startup.

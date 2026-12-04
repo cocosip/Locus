@@ -16,7 +16,9 @@ namespace Locus.Storage
     {
         private static readonly Encoding Utf8NoBom = new UTF8Encoding(false);
         private const string PayloadCrcPropertyName = "\"payloadCrc32\":";
-        private static readonly byte[] NullPayloadCrcToken = Utf8NoBom.GetBytes(PayloadCrcPropertyName + "null");
+        private static readonly byte[] MarkerBytes = Utf8NoBom.GetBytes(PayloadCrcPropertyName);
+        private static readonly byte[] NullTokenBytes = Utf8NoBom.GetBytes("null");
+        private static readonly byte[] LineTerminator = { (byte)'\n' };
         private static readonly JsonSerializerOptions JsonOptions = new JsonSerializerOptions
         {
             PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
@@ -58,7 +60,7 @@ namespace Locus.Storage
                 {
                     var record = records[i] ?? throw new ArgumentNullException(nameof(records));
                     sequenceNumber++;
-                    writer.Write(SerializeRecord(record, sequenceNumber));
+                    SerializeRecordInto(writer, record, sequenceNumber);
                 }
 
                 return writer.DetachBuffer();
@@ -102,7 +104,7 @@ namespace Locus.Storage
                         return new QueueEventJournalCodecReadResult(records, lineStartOffset, true, true);
                     }
 
-                    if (record == null || !ValidatePayloadChecksum(record))
+                    if (record == null || !ValidatePayloadChecksum(line, record))
                         return new QueueEventJournalCodecReadResult(records, lineStartOffset, true, true);
 
                     records.Add(record);
@@ -147,7 +149,7 @@ namespace Locus.Storage
                         return new QueueEventJournalCodecScanResult(lineStartOffset, lastSequenceNumber, true);
                     }
 
-                    if (record == null || !ValidatePayloadChecksum(record))
+                    if (record == null || !ValidatePayloadChecksum(line, record))
                         return new QueueEventJournalCodecScanResult(lineStartOffset, lastSequenceNumber, true);
 
                     if (record.SequenceNumber.HasValue && record.SequenceNumber.Value > lastSequenceNumber)
@@ -197,14 +199,6 @@ namespace Locus.Storage
             }
         }
 
-        private static uint ComputePayloadChecksum(QueueEventRecord record)
-        {
-            var payload = CloneRecord(record);
-            payload.PayloadCrc32 = null;
-            var bytes = SerializePayload(payload);
-            return QueueEventCrc32.Compute(bytes, 0, bytes.Length);
-        }
-
         /// <summary>
         /// Strips a leading UTF-8 byte order mark. The writer never emits one, but a journal that was
         /// hand-edited or produced by another tool used to be tolerated by the previous StreamReader
@@ -240,8 +234,7 @@ namespace Locus.Storage
 
         private static byte[] WriteLine(byte[] payload, uint checksum)
         {
-            var markerIndex = payload.AsSpan().IndexOf(NullPayloadCrcToken);
-            if (markerIndex < 0)
+            if (!TryFindPayloadCrcMarker(payload, out var markerIndex, out var valueStart))
             {
                 // The checksum field was not serialized as a null token, so the payload already is
                 // the line body the reader validates.
@@ -249,8 +242,8 @@ namespace Locus.Storage
             }
 
             var replacement = Utf8NoBom.GetBytes(PayloadCrcPropertyName + checksum.ToString(CultureInfo.InvariantCulture));
-            var tailStart = markerIndex + NullPayloadCrcToken.Length;
-            var line = new byte[payload.Length - NullPayloadCrcToken.Length + replacement.Length + 1];
+            var tailStart = valueStart + NullTokenBytes.Length;
+            var line = new byte[payload.Length - MarkerBytes.Length - NullTokenBytes.Length + replacement.Length + 1];
             Buffer.BlockCopy(payload, 0, line, 0, markerIndex);
             Buffer.BlockCopy(replacement, 0, line, markerIndex, replacement.Length);
             Buffer.BlockCopy(payload, tailStart, line, markerIndex + replacement.Length, payload.Length - tailStart);
@@ -266,39 +259,128 @@ namespace Locus.Storage
             return line;
         }
 
-        private static bool ValidatePayloadChecksum(QueueEventRecord record)
+        /// <summary>
+        /// Serializes one record straight into the pooled batch writer. Unlike
+        /// <see cref="SerializeRecord"/> this avoids allocating a second full-line buffer and a
+        /// per-record checksum-token array; only the JSON payload remains allocated.
+        /// </summary>
+        private static void SerializeRecordInto(
+            PooledByteBufferWriter writer,
+            QueueEventRecord record,
+            long sequenceNumber)
+        {
+            record.SequenceNumber = sequenceNumber;
+            record.PayloadCrc32 = null;
+
+            var payload = SerializePayload(record);
+            var checksum = QueueEventCrc32.Compute(payload, 0, payload.Length);
+            record.PayloadCrc32 = checksum;
+
+            if (!TryFindPayloadCrcMarker(payload, out var markerIndex, out var valueStart))
+            {
+                writer.Write(payload);
+                writer.Write(LineTerminator);
+                return;
+            }
+
+            var tailStart = valueStart + NullTokenBytes.Length;
+            writer.Write(payload.AsSpan(0, markerIndex));
+            writer.Write(MarkerBytes);
+
+            Span<byte> digits = stackalloc byte[10];
+            var digitStart = digits.Length;
+            var remaining = checksum;
+            do
+            {
+                digits[--digitStart] = (byte)('0' + (remaining % 10));
+                remaining /= 10;
+            }
+            while (remaining != 0);
+
+            writer.Write(digits.Slice(digitStart));
+            writer.Write(payload.AsSpan(tailStart));
+            writer.Write(LineTerminator);
+        }
+
+        /// <summary>
+        /// Verifies the stored checksum directly against the serialized line: the writer computes
+        /// the checksum over the payload with <c>"payloadCrc32":null</c>, so the line is hashed
+        /// in place with the numeric value replaced by that token. This avoids re-serializing and
+        /// re-parsing a record per read.
+        /// </summary>
+        private static bool ValidatePayloadChecksum(ReadOnlySpan<byte> line, QueueEventRecord record)
         {
             if (!record.PayloadCrc32.HasValue)
                 return true;
 
-            return ComputePayloadChecksum(record) == record.PayloadCrc32.Value;
+            var payload = TrimUtf8Bom(line);
+            if (!TryFindPayloadCrcMarker(payload, out _, out var valueStart))
+                return false;
+
+            var valueEnd = valueStart;
+            while (valueEnd < payload.Length && payload[valueEnd] >= (byte)'0' && payload[valueEnd] <= (byte)'9')
+                valueEnd++;
+
+            if (valueEnd == valueStart)
+                return false;
+
+            var checksum = QueueEventCrc32.Compute(
+                payload.Slice(0, valueStart),
+                NullTokenBytes,
+                payload.Slice(valueEnd));
+            return checksum == record.PayloadCrc32.Value;
         }
 
-        private static QueueEventRecord CloneRecord(QueueEventRecord record)
+        /// <summary>
+        /// Locates the <c>"payloadCrc32":</c> property without being fooled by the same byte sequence
+        /// inside a JSON string value. The serializer writes compact JSON, so a real property starts
+        /// right after <c>{</c> or <c>,</c>; string literals are skipped, including escapes.
+        /// </summary>
+        private static bool TryFindPayloadCrcMarker(
+            ReadOnlySpan<byte> payload,
+            out int markerIndex,
+            out int valueStart)
         {
-            return new QueueEventRecord
+            markerIndex = -1;
+            valueStart = -1;
+
+            var i = 0;
+            while (i < payload.Length)
             {
-                SchemaVersion = record.SchemaVersion,
-                EventId = record.EventId,
-                TenantId = record.TenantId,
-                FileKey = record.FileKey,
-                EventType = record.EventType,
-                OccurredAtUtc = record.OccurredAtUtc,
-                SequenceNumber = record.SequenceNumber,
-                PayloadCrc32 = record.PayloadCrc32,
-                VolumeId = record.VolumeId,
-                PhysicalPath = record.PhysicalPath,
-                DirectoryPath = record.DirectoryPath,
-                FileSize = record.FileSize,
-                Status = record.Status,
-                ProcessingStartTimeUtc = record.ProcessingStartTimeUtc,
-                RetryCount = record.RetryCount,
-                AvailableForProcessingAtUtc = record.AvailableForProcessingAtUtc,
-                ErrorMessage = record.ErrorMessage,
-                OriginalFileName = record.OriginalFileName,
-                FileExtension = record.FileExtension,
-                ImportOperationId = record.ImportOperationId,
-            };
+                if (payload[i] != (byte)'"')
+                {
+                    i++;
+                    continue;
+                }
+
+                var isPropertyBoundary = i == 0 || payload[i - 1] == (byte)',' || payload[i - 1] == (byte)'{';
+                if (isPropertyBoundary
+                    && payload.Length - i >= MarkerBytes.Length
+                    && payload.Slice(i, MarkerBytes.Length).SequenceEqual(MarkerBytes))
+                {
+                    markerIndex = i;
+                    valueStart = i + MarkerBytes.Length;
+                    return true;
+                }
+
+                // Skip the whole string so marker-like text inside a value is ignored.
+                i++;
+                while (i < payload.Length)
+                {
+                    var current = payload[i++];
+                    if (current == (byte)'\\')
+                    {
+                        if (i < payload.Length)
+                            i++;
+                        continue;
+                    }
+
+                    if (current == (byte)'"')
+                        break;
+                }
+            }
+
+            return false;
         }
 
         private static int GetInitialBatchCapacity(int recordCount)

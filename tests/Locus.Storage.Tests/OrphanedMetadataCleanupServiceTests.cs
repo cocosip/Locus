@@ -1,9 +1,7 @@
 using System;
-using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
 using Locus.Core.Abstractions;
-using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Moq;
 using Xunit;
@@ -33,14 +31,6 @@ namespace Locus.Storage.Tests
                 startupCoordinator);
         }
 
-        private static async Task<Task?> StartAndGetExecuteTaskAsync(OrphanedMetadataCleanupService service)
-        {
-            await service.StartAsync(CancellationToken.None);
-            return (Task?)typeof(BackgroundService)
-                .GetField("_executeTask", BindingFlags.NonPublic | BindingFlags.Instance)!
-                .GetValue(service);
-        }
-
         private static void MarkRuntimeReady(LocusStartupCoordinator coordinator)
         {
             coordinator.MarkVolumesReady();
@@ -64,8 +54,7 @@ namespace Locus.Storage.Tests
 
             var service = CreateService(scheduler, options);
 
-            var executeTask = await StartAndGetExecuteTaskAsync(service);
-            Assert.NotNull(executeTask);
+            await service.StartAsync(CancellationToken.None);
 
             // The first pass starts immediately; wait for it rather than guessing a fixed delay.
             var deadline = DateTime.UtcNow.AddSeconds(10);
@@ -111,9 +100,6 @@ namespace Locus.Storage.Tests
 
             var service = CreateService(scheduler, options);
             await service.StartAsync(CancellationToken.None);
-            var executeTask = (Task?)typeof(BackgroundService)
-                .GetField("_executeTask", BindingFlags.NonPublic | BindingFlags.Instance)!
-                .GetValue(service);
 
             var deadline = DateTime.UtcNow.AddSeconds(10);
             while (DateTime.UtcNow < deadline && calls < 2)
@@ -121,9 +107,8 @@ namespace Locus.Storage.Tests
 
             await service.StopAsync(CancellationToken.None);
 
+            // A faulted loop would have stopped after the first pass; two passes prove it survived.
             Assert.True(calls >= 2, $"expected the loop to survive the first failure, saw {calls} pass(es)");
-            Assert.NotNull(executeTask);
-            Assert.True(executeTask!.IsCompleted == false || executeTask.Status == TaskStatus.RanToCompletion);
         }
 
         [Fact]
@@ -140,16 +125,9 @@ namespace Locus.Storage.Tests
 
             var service = CreateService(scheduler, options);
             await service.StartAsync(CancellationToken.None);
-            var executeTask = (Task?)typeof(BackgroundService)
-                .GetField("_executeTask", BindingFlags.NonPublic | BindingFlags.Instance)!
-                .GetValue(service);
-
-            // Zero is the documented opt-out: the pass must not run at all.
-            if (executeTask != null)
-                await executeTask.WaitAsync(TimeSpan.FromSeconds(10));
-
             await service.StopAsync(CancellationToken.None);
 
+            // Zero is the documented opt-out: the pass must not run at all.
             scheduler.Verify(
                 s => s.CleanupOrphanedMetadataAsync(It.IsAny<CancellationToken>()),
                 Times.Never);

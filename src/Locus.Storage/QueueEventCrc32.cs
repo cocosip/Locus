@@ -1,20 +1,10 @@
 using System;
-using System.Text;
 
 namespace Locus.Storage
 {
     internal static class QueueEventCrc32
     {
         private static readonly uint[] Table = BuildTable();
-
-        public static uint Compute(string value)
-        {
-            if (value == null)
-                throw new ArgumentNullException(nameof(value));
-
-            var bytes = Encoding.UTF8.GetBytes(value);
-            return Compute(bytes, 0, bytes.Length);
-        }
 
         public static uint Compute(byte[] buffer, int offset, int count)
         {
@@ -27,11 +17,33 @@ namespace Locus.Storage
             if (count < 0 || offset + count > buffer.Length)
                 throw new ArgumentOutOfRangeException(nameof(count));
 
-            var crc = 0xFFFFFFFFu;
-            for (var i = 0; i < count; i++)
-                crc = (crc >> 8) ^ Table[(crc ^ buffer[offset + i]) & 0xFF];
+            return Compute(new ReadOnlySpan<byte>(buffer, offset, count));
+        }
 
+        public static uint Compute(ReadOnlySpan<byte> buffer)
+        {
+            return ~Append(0xFFFFFFFFu, buffer);
+        }
+
+        /// <summary>
+        /// Computes the checksum of the concatenation of three spans without materializing the
+        /// combined buffer. Used to validate a serialized line in place.
+        /// </summary>
+        public static uint Compute(ReadOnlySpan<byte> first, ReadOnlySpan<byte> second, ReadOnlySpan<byte> third)
+        {
+            var crc = 0xFFFFFFFFu;
+            crc = Append(crc, first);
+            crc = Append(crc, second);
+            crc = Append(crc, third);
             return ~crc;
+        }
+
+        private static uint Append(uint crc, ReadOnlySpan<byte> buffer)
+        {
+            for (var i = 0; i < buffer.Length; i++)
+                crc = (crc >> 8) ^ Table[(crc ^ buffer[i]) & 0xFF];
+
+            return crc;
         }
 
         private static uint[] BuildTable()

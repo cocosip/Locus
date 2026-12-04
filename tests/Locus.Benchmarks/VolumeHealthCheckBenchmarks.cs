@@ -21,9 +21,9 @@ namespace Locus.Benchmarks
     [SimpleJob(warmupCount: 3, iterationCount: 5)]
     public class VolumeHealthCheckBenchmarks : IDisposable
     {
-        private IFileSystem _fileSystem;
-        private LocalFileSystemVolume _volume;
-        private string _testDirectory;
+        private IFileSystem _fileSystem = null!;
+        private LocalFileSystemVolume _volume = null!;
+        private string _testDirectory = null!;
 
         [GlobalSetup]
         public void Setup()

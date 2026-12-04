@@ -75,40 +75,60 @@ namespace Locus.Storage
             stream.Seek(startOffset, SeekOrigin.Begin);
             var records = new List<QueueEventRecord>(maxRecords);
             var nextOffset = startOffset;
+            // One rented payload buffer is reused for every record in the batch; the previous
+            // implementation allocated a payload array plus a MemoryStream/BinaryReader per record.
+            var payloadBuffer = ArrayPool<byte>.Shared.Rent(256);
 
-            using (var reader = new BinaryReader(stream, Utf8NoBom, leaveOpen: true))
+            try
             {
-                while (records.Count < maxRecords)
+                using (var reader = new BinaryReader(stream, Utf8NoBom, leaveOpen: true))
                 {
-                    ct.ThrowIfCancellationRequested();
-
-                    var recordStartOffset = nextOffset;
-                    if (stream.Position >= stream.Length)
-                        break;
-
-                    if (!TryReadRecordHeader(stream, reader, out var header))
-                        return new QueueEventJournalCodecReadResult(records, recordStartOffset, true, true);
-
-                    var payload = reader.ReadBytes(header.PayloadLength);
-                    if (payload.Length != header.PayloadLength)
-                        return new QueueEventJournalCodecReadResult(records, recordStartOffset, true, true);
-
-                    nextOffset = stream.Position;
-                    if (QueueEventCrc32.Compute(payload, 0, payload.Length) != header.PayloadChecksum)
-                        return new QueueEventJournalCodecReadResult(records, recordStartOffset, true, true);
-
-                    QueueEventRecord record;
-                    try
+                    while (records.Count < maxRecords)
                     {
-                        record = ReadPayload(payload, header.Version, header.SequenceNumber, header.PayloadChecksum);
-                    }
-                    catch (Exception ex) when (IsCorruptPayload(ex))
-                    {
-                        return new QueueEventJournalCodecReadResult(records, recordStartOffset, true, true);
-                    }
+                        ct.ThrowIfCancellationRequested();
 
-                    records.Add(record);
+                        var recordStartOffset = nextOffset;
+                        if (stream.Position >= stream.Length)
+                            break;
+
+                        if (!TryReadRecordHeader(stream, reader, out var header))
+                            return new QueueEventJournalCodecReadResult(records, recordStartOffset, true, true);
+
+                        if (payloadBuffer.Length < header.PayloadLength)
+                        {
+                            ArrayPool<byte>.Shared.Return(payloadBuffer);
+                            payloadBuffer = ArrayPool<byte>.Shared.Rent(header.PayloadLength);
+                        }
+
+                        if (!TryReadExactly(stream, payloadBuffer, header.PayloadLength))
+                            return new QueueEventJournalCodecReadResult(records, recordStartOffset, true, true);
+
+                        nextOffset = stream.Position;
+                        if (QueueEventCrc32.Compute(payloadBuffer, 0, header.PayloadLength) != header.PayloadChecksum)
+                            return new QueueEventJournalCodecReadResult(records, recordStartOffset, true, true);
+
+                        QueueEventRecord record;
+                        try
+                        {
+                            record = ReadPayload(
+                                payloadBuffer,
+                                header.PayloadLength,
+                                header.Version,
+                                header.SequenceNumber,
+                                header.PayloadChecksum);
+                        }
+                        catch (Exception ex) when (IsCorruptPayload(ex))
+                        {
+                            return new QueueEventJournalCodecReadResult(records, recordStartOffset, true, true);
+                        }
+
+                        records.Add(record);
+                    }
                 }
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(payloadBuffer);
             }
 
             return new QueueEventJournalCodecReadResult(records, nextOffset, nextOffset >= stream.Length, false);
@@ -235,40 +255,42 @@ namespace Locus.Storage
             WriteNullableString(buffer, ref offset, layout.ImportOperationId);
         }
 
-        private static QueueEventRecord ReadPayload(byte[] payload, short recordVersion, long sequenceNumber, uint payloadChecksum)
+        private static QueueEventRecord ReadPayload(
+            byte[] payload,
+            int payloadLength,
+            short recordVersion,
+            long sequenceNumber,
+            uint payloadChecksum)
         {
-            using (var stream = new MemoryStream(payload, writable: false))
-            using (var reader = new BinaryReader(stream, Utf8NoBom, leaveOpen: true))
+            var offset = 0;
+            var record = new QueueEventRecord
             {
-                var record = new QueueEventRecord
-                {
-                    SchemaVersion = reader.ReadInt32(),
-                    EventType = (QueueEventType)reader.ReadInt32(),
-                    OccurredAtUtc = new DateTime(reader.ReadInt64(), DateTimeKind.Utc),
-                    FileSize = ReadNullableInt64(reader, -1L),
-                    Status = ReadNullableStatus(reader),
-                    RetryCount = ReadNullableInt32(reader, int.MinValue),
-                    ProcessingStartTimeUtc = ReadNullableDateTime(reader),
-                    AvailableForProcessingAtUtc = ReadNullableDateTime(reader),
-                    EventId = ReadNullableString(reader) ?? Guid.NewGuid().ToString("N"),
-                    TenantId = ReadNullableString(reader) ?? string.Empty,
-                    FileKey = ReadNullableString(reader) ?? string.Empty,
-                    VolumeId = ReadNullableString(reader),
-                    PhysicalPath = ReadNullableString(reader),
-                    DirectoryPath = ReadNullableString(reader),
-                    ErrorMessage = ReadNullableString(reader),
-                    OriginalFileName = ReadNullableString(reader),
-                    FileExtension = ReadNullableString(reader),
-                    ImportOperationId = recordVersion >= 2 ? ReadNullableString(reader) : null,
-                    SequenceNumber = sequenceNumber,
-                    PayloadCrc32 = payloadChecksum,
-                };
+                SchemaVersion = ReadInt32(payload, payloadLength, ref offset),
+                EventType = (QueueEventType)ReadInt32(payload, payloadLength, ref offset),
+                OccurredAtUtc = new DateTime(ReadInt64(payload, payloadLength, ref offset), DateTimeKind.Utc),
+                FileSize = ReadNullableInt64(payload, payloadLength, ref offset, -1L),
+                Status = ReadNullableStatus(payload, payloadLength, ref offset),
+                RetryCount = ReadNullableInt32(payload, payloadLength, ref offset, int.MinValue),
+                ProcessingStartTimeUtc = ReadNullableDateTime(payload, payloadLength, ref offset),
+                AvailableForProcessingAtUtc = ReadNullableDateTime(payload, payloadLength, ref offset),
+                EventId = ReadNullableString(payload, payloadLength, ref offset) ?? Guid.NewGuid().ToString("N"),
+                TenantId = ReadNullableString(payload, payloadLength, ref offset) ?? string.Empty,
+                FileKey = ReadNullableString(payload, payloadLength, ref offset) ?? string.Empty,
+                VolumeId = ReadNullableString(payload, payloadLength, ref offset),
+                PhysicalPath = ReadNullableString(payload, payloadLength, ref offset),
+                DirectoryPath = ReadNullableString(payload, payloadLength, ref offset),
+                ErrorMessage = ReadNullableString(payload, payloadLength, ref offset),
+                OriginalFileName = ReadNullableString(payload, payloadLength, ref offset),
+                FileExtension = ReadNullableString(payload, payloadLength, ref offset),
+                ImportOperationId = recordVersion >= 2 ? ReadNullableString(payload, payloadLength, ref offset) : null,
+                SequenceNumber = sequenceNumber,
+                PayloadCrc32 = payloadChecksum,
+            };
 
-                if (stream.Position != stream.Length)
-                    throw new InvalidDataException("Binary queue journal payload contains unread bytes.");
+            if (offset != payloadLength)
+                throw new InvalidDataException("Binary queue journal payload contains unread bytes.");
 
-                return record;
-            }
+            return record;
         }
 
         private static void WriteNullableString(byte[] buffer, ref int offset, NullableStringEncodingInfo value)
@@ -352,35 +374,44 @@ namespace Locus.Storage
             }
         }
 
-        private static string? ReadNullableString(BinaryReader reader)
+        private static string? ReadNullableString(byte[] payload, int payloadLength, ref int offset)
         {
-            return reader.ReadBoolean() ? reader.ReadString() : null;
+            if (ReadByte(payload, payloadLength, ref offset) == 0)
+                return null;
+
+            var byteCount = Read7BitEncodedInt(payload, payloadLength, ref offset);
+            if (byteCount < 0 || payloadLength - offset < byteCount)
+                throw new EndOfStreamException("Binary queue journal payload is truncated.");
+
+            var value = Utf8NoBom.GetString(payload, offset, byteCount);
+            offset += byteCount;
+            return value;
         }
 
-        private static DateTime? ReadNullableDateTime(BinaryReader reader)
+        private static DateTime? ReadNullableDateTime(byte[] payload, int payloadLength, ref int offset)
         {
-            var ticks = reader.ReadInt64();
+            var ticks = ReadInt64(payload, payloadLength, ref offset);
             if (ticks == long.MinValue)
                 return null;
 
             return new DateTime(ticks, DateTimeKind.Utc);
         }
 
-        private static long? ReadNullableInt64(BinaryReader reader, long nullSentinel)
+        private static long? ReadNullableInt64(byte[] payload, int payloadLength, ref int offset, long nullSentinel)
         {
-            var value = reader.ReadInt64();
+            var value = ReadInt64(payload, payloadLength, ref offset);
             return value == nullSentinel ? (long?)null : value;
         }
 
-        private static int? ReadNullableInt32(BinaryReader reader, int nullSentinel)
+        private static int? ReadNullableInt32(byte[] payload, int payloadLength, ref int offset, int nullSentinel)
         {
-            var value = reader.ReadInt32();
+            var value = ReadInt32(payload, payloadLength, ref offset);
             return value == nullSentinel ? (int?)null : value;
         }
 
-        private static FileProcessingStatus? ReadNullableStatus(BinaryReader reader)
+        private static FileProcessingStatus? ReadNullableStatus(byte[] payload, int payloadLength, ref int offset)
         {
-            var value = reader.ReadInt32();
+            var value = ReadInt32(payload, payloadLength, ref offset);
             return value == int.MinValue ? (FileProcessingStatus?)null : (FileProcessingStatus)value;
         }
 
@@ -399,6 +430,21 @@ namespace Locus.Storage
         /// Reads the fixed record header and validates it together with the remaining file length.
         /// Returns <c>false</c> when the next record cannot be parsed completely.
         /// </summary>
+        private static bool TryReadExactly(Stream stream, byte[] buffer, int count)
+        {
+            var read = 0;
+            while (read < count)
+            {
+                var chunk = stream.Read(buffer, read, count - read);
+                if (chunk <= 0)
+                    return false;
+
+                read += chunk;
+            }
+
+            return true;
+        }
+
         private static bool TryReadRecordHeader(Stream stream, BinaryReader reader, out RecordHeader header)
         {
             header = default;

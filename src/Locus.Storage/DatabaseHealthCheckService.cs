@@ -414,10 +414,15 @@ namespace Locus.Storage
 
                 return false;
             }
-            catch
+            catch (Exception ex)
             {
-                // Ignore access denied or other errors
-                return false;
+                // Cannot prove the tenant is empty (access denied, disappearing mount, I/O error).
+                // Reporting "no files" would mask a tenant whose metadata should be rebuilt.
+                _logger.LogWarning(
+                    ex,
+                    "Unable to scan tenant directory {DirectoryPath}; assuming it contains files.",
+                    directoryPath);
+                return true;
             }
         }
 
@@ -425,7 +430,9 @@ namespace Locus.Storage
         {
             try
             {
-                return _fileSystem.Directory.EnumerateFiles(directoryPath, "*", SearchOption.TopDirectoryOnly);
+                // Materialize inside the try: a lazy enumerable throws on the first MoveNext call,
+                // which happens after this method has already returned.
+                return _fileSystem.Directory.EnumerateFiles(directoryPath, "*", SearchOption.TopDirectoryOnly).ToArray();
             }
             catch
             {
@@ -437,7 +444,7 @@ namespace Locus.Storage
         {
             try
             {
-                return _fileSystem.Directory.EnumerateDirectories(directoryPath);
+                return _fileSystem.Directory.EnumerateDirectories(directoryPath).ToArray();
             }
             catch
             {

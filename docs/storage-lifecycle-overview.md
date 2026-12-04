@@ -602,7 +602,7 @@ flowchart TD
     M -->|"No"| O["Write back the quota projection"]
 
     N --> O
-O --> P["Run manual quota reconciliation as needed"]
+    O --> P["Run manual quota reconciliation as needed"]
 ```
 
 ## 12. How to Compensate When the Process Crashes but the Database Is Intact

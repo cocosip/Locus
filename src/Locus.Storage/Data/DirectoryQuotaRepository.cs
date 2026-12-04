@@ -132,8 +132,7 @@ CREATE TABLE IF NOT EXISTS quotas (
     enabled        INTEGER NOT NULL DEFAULT 1,
     last_updated   TEXT NOT NULL,
     created_at     TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_quotas_enabled ON quotas(enabled);";
+);";
 
         /// <summary>
         /// Gets or creates a SQLite connection for a tenant.
@@ -142,118 +141,121 @@ CREATE INDEX IF NOT EXISTS idx_quotas_enabled ON quotas(enabled);";
         {
             TenantIdValidator.Validate(tenantId, nameof(tenantId));
 
-            // Use Lazy<SqliteConnection> to ensure thread-safe initialization.
-            var lazyConn = _databases.GetOrAdd(tenantId, tid => new Lazy<SqliteConnection>(() =>
+            // Serialize Lazy selection/evaluation with maintenance eviction (VACUUM/rebuild):
+            // otherwise a connection can be disposed while another thread is still opening it.
+            lock (GetDatabaseLock(tenantId))
             {
-                SqliteConnection? conn = null;
+                var lazyConn = _databases.GetOrAdd(
+                    tenantId,
+                    tid => new Lazy<SqliteConnection>(
+                        () => OpenDatabaseForTenant(tid),
+                        LazyThreadSafetyMode.ExecutionAndPublication));
+
                 try
                 {
-                    // Ensure tenant subdirectory exists (thread-safe in case of concurrent access)
-                    var tenantDir = GetTenantDirectoryPath(tid);
-                    if (!_fileSystem.Directory.Exists(tenantDir))
-                        _fileSystem.Directory.CreateDirectory(tenantDir);
-
-                    var dbPath = _fileSystem.Path.Combine(tenantDir, "quotas.db");
-                    conn = OpenWithTransientRetry(dbPath, tid);
-
-                    _logger.LogDebug("Created/opened SQLite quota database for tenant {TenantId} at {Path}", tid, dbPath);
-
-                    // Load all quotas into memory on first access
-                    LoadQuotasForTenant(tid, conn);
-
-                    return conn;
+                    return lazyConn.Value;
                 }
-                catch (Exception ex) when (IsRecoverableDatabaseException(ex))
+                catch
                 {
-                    DisposeOpenConnection(conn, tid, "initialization");
+                    // Lazy caches factory exceptions. Remove only this failed instance after the
+                    // factory has unwound so the next access can retry instead of replaying the error
+                    // for the lifetime of the process.
+                    ((ICollection<KeyValuePair<string, Lazy<SqliteConnection>>>)_databases)
+                        .Remove(new KeyValuePair<string, Lazy<SqliteConnection>>(tenantId, lazyConn));
+                    throw;
+                }
+            }
+        }
 
-                    _logger.LogError(ex,
-                        "CORRUPTED QUOTA DATABASE DETECTED for tenant {TenantId} during initialization. Attempting automatic recovery...",
-                        tid);
+        /// <summary>
+        /// Opens (and on corruption rebuilds) the tenant quota database. Runs inside the Lazy
+        /// factory, so it must not call back into <see cref="GetDatabase"/>.
+        /// </summary>
+        private SqliteConnection OpenDatabaseForTenant(string tid)
+        {
+            SqliteConnection? conn = null;
+            try
+            {
+                // Ensure tenant subdirectory exists (thread-safe in case of concurrent access)
+                var tenantDir = GetTenantDirectoryPath(tid);
+                if (!_fileSystem.Directory.Exists(tenantDir))
+                    _fileSystem.Directory.CreateDirectory(tenantDir);
 
+                var dbPath = _fileSystem.Path.Combine(tenantDir, "quotas.db");
+                conn = OpenWithTransientRetry(dbPath, tid);
+
+                _logger.LogDebug("Created/opened SQLite quota database for tenant {TenantId} at {Path}", tid, dbPath);
+
+                // Load all quotas into memory on first access
+                LoadQuotasForTenant(tid, conn);
+
+                return conn;
+            }
+            catch (Exception ex) when (IsRecoverableDatabaseException(ex))
+            {
+                SqliteTenantDatabase.DisposeQuietly(_logger, conn, "quota database", tid, "initialization");
+
+                _logger.LogError(ex,
+                    "CORRUPTED QUOTA DATABASE DETECTED for tenant {TenantId} during initialization. Attempting automatic recovery...",
+                    tid);
+
+                try
+                {
+                    // IMPORTANT: Do NOT call _databases.TryRemove(tid) or RebuildDatabaseNoLock(tid)
+                    // from inside the Lazy factory:
+                    //   - TryRemove would allow a concurrent thread to insert a competing Lazy
+                    //     into _databases while this factory is still executing, creating a race
+                    //     where two threads initialize the same database file simultaneously.
+                    //   - RebuildDatabaseNoLock calls lazyConn.Value which would deadlock because
+                    //     the Lazy lock (ExecutionAndPublication) is already held by this thread.
+                    // Instead, perform the file-level rebuild operations inline here.
+                    // The Lazy lock itself guarantees that only this thread is running this path.
+                    var dbPath = GetDatabasePath(tid);
+
+                    // Clear stale in-memory state so the Write-Behind timer cannot flush
+                    // old counts into the freshly rebuilt database.
+                    _quotaCache.TryRemove(tid, out _);
+                    _atomicCounters.TryRemove(tid, out _);
+                    _dirtyDirectoryKeysByTenant.TryRemove(tid, out _);
+                    _dirtyTenants.TryRemove(tid, out _);
+
+                    // This path runs inside the tenant's Lazy initialization before a shared
+                    // connection is published, so there is no pooled tenant handle to evict here.
+                    SqliteTenantDatabase.BackupAndDeleteCorrupted(
+                        _fileSystem,
+                        _logger,
+                        dbPath,
+                        "quota database");
+
+                    // Open fresh connection and reload quotas into the in-memory cache.
+                    SqliteConnection? recoveredConn = null;
                     try
                     {
-                        // IMPORTANT: Do NOT call _databases.TryRemove(tid) or RebuildDatabaseNoLock(tid)
-                        // from inside the Lazy factory:
-                        //   - TryRemove would allow a concurrent thread to insert a competing Lazy
-                        //     into _databases while this factory is still executing, creating a race
-                        //     where two threads initialize the same database file simultaneously.
-                        //   - RebuildDatabaseNoLock calls lazyConn.Value which would deadlock because
-                        //     the Lazy lock (ExecutionAndPublication) is already held by this thread.
-                        // Instead, perform the file-level rebuild operations inline here.
-                        // The Lazy lock itself guarantees that only this thread is running this path.
-                        var dbPath = GetDatabasePath(tid);
+                        recoveredConn = OpenAndInitializeConnection(dbPath);
+                        LoadQuotasForTenant(tid, recoveredConn);
 
-                        // Clear stale in-memory state so the Write-Behind timer cannot flush
-                        // old counts into the freshly rebuilt database.
-                        _quotaCache.TryRemove(tid, out _);
-                        _atomicCounters.TryRemove(tid, out _);
-                        _dirtyDirectoryKeysByTenant.TryRemove(tid, out _);
-                        _dirtyTenants.TryRemove(tid, out _);
-
-                        if (_fileSystem.File.Exists(dbPath))
-                        {
-                            // This path runs inside the tenant's Lazy initialization before a
-                            // shared connection is published, so there is no pooled tenant handle
-                            // to evict here. Ensuring writable artifacts is sufficient.
-                            EnsureWritableDatabaseArtifacts(dbPath);
-
-                            var backupPath = $"{dbPath}.corrupted.{DateTime.UtcNow:yyyyMMddHHmmss}";
-                            _fileSystem.File.Copy(dbPath, backupPath, overwrite: true);
-                            _logger.LogInformation("Backed up corrupted quota database: {BackupPath}", backupPath);
-
-                            _fileSystem.File.Delete(dbPath);
-                            _logger.LogInformation("Deleted corrupted quota database: {DatabasePath}", dbPath);
-
-                            DeleteSidecarFiles(dbPath);
-                        }
-
-                        // Open fresh connection and reload quotas into the in-memory cache.
-                        SqliteConnection? recoveredConn = null;
-                        try
-                        {
-                            recoveredConn = OpenAndInitializeConnection(dbPath);
-                            LoadQuotasForTenant(tid, recoveredConn);
-
-                            _logger.LogWarning(
-                                "Quota database rebuilt for tenant {TenantId} during initialization.",
-                                tid);
-                            _logger.LogInformation(
-                                "Successfully recovered and initialized quota database for tenant {TenantId}",
-                                tid);
-
-                            return recoveredConn;
-                        }
-                        catch
-                        {
-                            DisposeOpenConnection(recoveredConn, tid, "recovery");
-                            _databases.TryRemove(tid, out _);
-                            throw;
-                        }
-                    }
-                    catch (Exception recoveryEx)
-                    {
-                        _databases.TryRemove(tid, out _);
-                        _logger.LogError(recoveryEx,
-                            "Failed to recover corrupted quota database for tenant {TenantId} during initialization",
+                        _logger.LogWarning(
+                            "Quota database rebuilt for tenant {TenantId} during initialization.",
                             tid);
+                        _logger.LogInformation(
+                            "Successfully recovered and initialized quota database for tenant {TenantId}",
+                            tid);
+
+                        return recoveredConn;
+                    }
+                    catch
+                    {
+                        SqliteTenantDatabase.DisposeQuietly(_logger, recoveredConn, "quota database", tid, "recovery");
                         throw;
                     }
                 }
-            }, LazyThreadSafetyMode.ExecutionAndPublication));
-
-            try
-            {
-                return lazyConn.Value;
-            }
-            catch
-            {
-                // Lazy caches factory exceptions. Remove only this failed instance after the
-                // factory has unwound so the next access can retry instead of replaying the error
-                // for the lifetime of the process.
-                ((ICollection<KeyValuePair<string, Lazy<SqliteConnection>>>)_databases)
-                    .Remove(new KeyValuePair<string, Lazy<SqliteConnection>>(tenantId, lazyConn));
-                throw;
+                catch (Exception recoveryEx)
+                {
+                    _logger.LogError(recoveryEx,
+                        "Failed to recover corrupted quota database for tenant {TenantId} during initialization",
+                        tid);
+                    throw;
+                }
             }
         }
 
@@ -261,23 +263,11 @@ CREATE INDEX IF NOT EXISTS idx_quotas_enabled ON quotas(enabled);";
 
         private SqliteConnection OpenWithTransientRetry(string dbPath, string tenantId)
         {
-            for (var attempt = 1; ; attempt++)
-            {
-                try
-                {
-                    return OpenAndInitializeConnection(dbPath);
-                }
-                catch (Exception ex) when (SqliteFailureClassifier.IsTransient(ex) && attempt < TransientRetryAttempts)
-                {
-                    _logger.LogWarning(
-                        ex,
-                        "Transient SQLite failure opening quota database for tenant {TenantId} (attempt {Attempt}/{MaxAttempts}); retrying.",
-                        tenantId,
-                        attempt,
-                        TransientRetryAttempts);
-                    Thread.Sleep(50 * attempt);
-                }
-            }
+            return SqliteTenantDatabase.OpenWithTransientRetry(
+                _logger,
+                "quota database",
+                tenantId,
+                () => OpenAndInitializeConnection(dbPath));
         }
 
         /// <summary>
@@ -356,33 +346,6 @@ CREATE INDEX IF NOT EXISTS idx_quotas_enabled ON quotas(enabled);";
             return _fileSystem.Path.Combine(_quotaDirectory, tenantId);
         }
 
-        private void EnsureWritableDatabaseArtifacts(string dbPath)
-        {
-            ClearReadOnlyAttributeIfNeeded(dbPath);
-            ClearReadOnlyAttributeIfNeeded(dbPath + "-wal");
-            ClearReadOnlyAttributeIfNeeded(dbPath + "-shm");
-        }
-
-        private void ClearReadOnlyAttributeIfNeeded(string path)
-        {
-            if (!_fileSystem.File.Exists(path))
-                return;
-
-            try
-            {
-                var fileInfo = _fileSystem.FileInfo.New(path);
-                if (!fileInfo.IsReadOnly)
-                    return;
-
-                fileInfo.IsReadOnly = false;
-                _logger.LogWarning("Cleared read-only attribute from SQLite file: {Path}", path);
-            }
-            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is NotSupportedException)
-            {
-                _logger.LogWarning(ex, "Failed to clear read-only attribute from SQLite file: {Path}", path);
-            }
-        }
-
         private InvalidOperationException CreateReadonlyDatabaseException(string dbPath, SqliteException ex)
         {
             var directory = _fileSystem.Path.GetDirectoryName(dbPath) ?? _quotaDirectory;
@@ -399,7 +362,7 @@ CREATE INDEX IF NOT EXISTS idx_quotas_enabled ON quotas(enabled);";
         {
             SqliteConnection? conn = null;
 
-            EnsureWritableDatabaseArtifacts(dbPath);
+            SqliteTenantDatabase.EnsureWritableArtifacts(_fileSystem, _logger, dbPath);
 
             try
             {
@@ -512,50 +475,6 @@ CREATE INDEX IF NOT EXISTS idx_quotas_enabled ON quotas(enabled);";
         }
 
         /// <summary>
-        /// Deletes SQLite WAL and SHM sidecar files for a given database path.
-        /// Called after deleting a corrupted database so the new database starts clean.
-        /// </summary>
-        private void DeleteSidecarFiles(string dbPath)
-        {
-            foreach (var suffix in new[] { "-wal", "-shm" })
-            {
-                var sidecarPath = dbPath + suffix;
-                if (_fileSystem.File.Exists(sidecarPath))
-                {
-                    try
-                    {
-                        ClearReadOnlyAttributeIfNeeded(sidecarPath);
-                        _fileSystem.File.Delete(sidecarPath);
-                        _logger.LogInformation("Deleted SQLite sidecar file: {Path}", sidecarPath);
-                    }
-                    catch (Exception ex)
-                    {
-                        _logger.LogWarning(ex, "Failed to delete SQLite sidecar file: {Path}", sidecarPath);
-                    }
-                }
-            }
-        }
-
-        private void DisposeOpenConnection(SqliteConnection? conn, string tenantId, string phase)
-        {
-            if (conn == null)
-                return;
-
-            try
-            {
-                conn.Dispose();
-            }
-            catch (Exception disposeEx)
-            {
-                _logger.LogWarning(
-                    disposeEx,
-                    "Error disposing SQLite quota connection during {Phase} recovery for tenant {TenantId}",
-                    phase,
-                    tenantId);
-            }
-        }
-
-        /// <summary>
         /// Checks whether the exception indicates database corruption that requires a rebuild.
         /// Only SQLITE_CORRUPT (11) and SQLITE_NOTADB (26) qualify.
         /// </summary>
@@ -615,7 +534,7 @@ CREATE INDEX IF NOT EXISTS idx_quotas_enabled ON quotas(enabled);";
                 _dirtyTenants.TryRemove(tenantId, out _);
 
                 // Backup and delete corrupted database
-                EnsureWritableDatabaseArtifacts(dbPath);
+                SqliteTenantDatabase.EnsureWritableArtifacts(_fileSystem, _logger, dbPath);
                 var backupPath = $"{dbPath}.corrupted.{DateTime.UtcNow:yyyyMMddHHmmss}";
                 _fileSystem.File.Copy(dbPath, backupPath, overwrite: true);
                 _logger.LogInformation("Backed up corrupted quota database: {BackupPath}", backupPath);
@@ -624,7 +543,7 @@ CREATE INDEX IF NOT EXISTS idx_quotas_enabled ON quotas(enabled);";
                 _logger.LogInformation("Deleted corrupted quota database: {DatabasePath}", dbPath);
 
                 // Also delete SQLite WAL and SHM sidecar files so the new database starts clean.
-                DeleteSidecarFiles(dbPath);
+                SqliteTenantDatabase.DeleteSidecarFiles(_fileSystem, _logger, dbPath);
 
                 return backupPath;
             }
@@ -634,7 +553,7 @@ CREATE INDEX IF NOT EXISTS idx_quotas_enabled ON quotas(enabled);";
         /// Persists a quota change with automatic recovery on corruption.
         /// Must be called while holding the tenant lock.
         /// </summary>
-        private void PersistQuotaWithRecoveryNoLock(string tenantId, DirectoryQuota quota, bool useUpsert)
+        private void PersistQuotaWithRecoveryNoLock(string tenantId, DirectoryQuota quota)
         {
             try
             {
@@ -713,7 +632,7 @@ CREATE INDEX IF NOT EXISTS idx_quotas_enabled ON quotas(enabled);";
                     LastUpdated = DateTime.UtcNow
                 };
 
-                PersistQuotaWithRecoveryNoLock(tenantId, newQuota, useUpsert: true);
+                PersistQuotaWithRecoveryNoLock(tenantId, newQuota);
                 return newQuota;
             });
         }
@@ -1087,7 +1006,7 @@ ON CONFLICT(directory_path) DO UPDATE SET
             try
             {
                 quota.LastUpdated = DateTime.UtcNow;
-                PersistQuotaWithRecoveryNoLock(tenantId, quota, useUpsert: true);
+                PersistQuotaWithRecoveryNoLock(tenantId, quota);
 
                 // Propagate config changes to atomic state so the hot-path CAS check
                 // uses the updated limit immediately (without waiting for restart).
@@ -1168,7 +1087,7 @@ ON CONFLICT(directory_path) DO UPDATE SET
                 LastUpdated = DateTime.UtcNow
             };
 
-            PersistQuotaWithRecoveryNoLock(tenantId, snapshot, useUpsert: true);
+            PersistQuotaWithRecoveryNoLock(tenantId, snapshot);
 
             var state = GetOrCreateAtomicState(tenantId, directoryPath);
             Interlocked.Exchange(ref state.Count, count);
@@ -1409,7 +1328,7 @@ ON CONFLICT(directory_path) DO UPDATE SET
                     }
 
                     // Step 2: run VACUUM on a fresh dedicated connection.
-                    EnsureWritableDatabaseArtifacts(dbPath);
+                    SqliteTenantDatabase.EnsureWritableArtifacts(_fileSystem, _logger, dbPath);
 
                     var vacuumConnStr = _sqliteOptions.BuildConnectionString(dbPath);
                     using (var vacuumConn = new SqliteConnection(vacuumConnStr))

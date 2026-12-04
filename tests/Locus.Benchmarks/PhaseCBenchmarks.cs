@@ -106,6 +106,7 @@ namespace Locus.Benchmarks
         private LocalFileSystemVolume _volume = null!;
         private Action<LocalFileSystemVolume, string> _trackKnownDirectory = null!;
         private ConcurrentDictionary<string, byte> _knownDirectories = null!;
+        private FieldInfo _knownDirectoryCountField = null!;
         private string _rootDirectory = string.Empty;
         private int _directorySequence;
 
@@ -139,6 +140,10 @@ namespace Locus.Benchmarks
                 .GetField("_knownDirectories", BindingFlags.Instance | BindingFlags.NonPublic)
                 ?.GetValue(_volume)
                 ?? throw new InvalidOperationException("_knownDirectories not found."));
+
+            _knownDirectoryCountField = typeof(LocalFileSystemVolume)
+                .GetField("_knownDirectoryCount", BindingFlags.Instance | BindingFlags.NonPublic)
+                ?? throw new InvalidOperationException("_knownDirectoryCount not found.");
         }
 
         [IterationSetup]
@@ -146,6 +151,9 @@ namespace Locus.Benchmarks
         {
             _knownDirectories.Clear();
             _knownDirectories.TryAdd(_volume.MountPath, 0);
+            // Trim decisions read the O(1) counter, not the dictionary; reset both so trim behavior
+            // tracks the cache occupancy actually seeded for this iteration.
+            _knownDirectoryCountField.SetValue(_volume, 1);
             _directorySequence = 0;
         }
 

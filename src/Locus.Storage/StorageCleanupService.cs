@@ -878,6 +878,12 @@ namespace Locus.Storage
                 return await directoryQuotaProjectionManager.ApplyAcceptedProjectionAsync(tenantId, normalizedDirectoryPath, ct);
             }
 
+            if (_directoryQuotaManager is IDirectoryQuotaCompensationManager directoryQuotaCompensationManager)
+            {
+                await directoryQuotaCompensationManager.CompensateIncrementFileCountAsync(tenantId, normalizedDirectoryPath, ct);
+                return false;
+            }
+
             await _quotaMaintenanceStore.ForceIncrementAsync(tenantId, normalizedDirectoryPath, ct);
             return false;
         }
@@ -1229,7 +1235,11 @@ namespace Locus.Storage
                 RecordStatusCleanupIteration("timeout_reset", tenantId, result.CandidateCount, iterationStartedAt);
                 resetCount += result.RecoveredCount;
 
-                if (!result.GateAcquired || result.CandidateCount < _statusCleanupBatchSizePerTenant)
+                // A full batch that did not fully recover would keep the same candidates eligible,
+                // so stop instead of re-reading the same batch for the rest of the cleanup cycle.
+                if (!result.GateAcquired
+                    || result.CandidateCount < _statusCleanupBatchSizePerTenant
+                    || result.RecoveredCount < result.CandidateCount)
                     break;
             }
 
@@ -1463,8 +1473,6 @@ namespace Locus.Storage
                     break;
                 }
 
-                var removedThisIteration = 0;
-
                 foreach (var metadata in batch)
                 {
                     if (!metadata.LastFailedAt.HasValue)
@@ -1499,7 +1507,6 @@ namespace Locus.Storage
                                 }
 
                                 removedCount++;
-                                removedThisIteration++;
                                 continue;
                             }
                             catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -1737,7 +1744,6 @@ namespace Locus.Storage
                     }
 
                     removedCount++;
-                    removedThisIteration++;
                 }
 
                 RecordStatusCleanupIteration("failed_cleanup", tenantId, batch.Count, iterationStartedAt);
@@ -2091,70 +2097,7 @@ namespace Locus.Storage
 
         private bool TryConfirmPhysicalFileExists(string physicalPath, out bool physicalFileExists)
         {
-            physicalFileExists = false;
-
-            if (_fileSystem.File.Exists(physicalPath))
-            {
-                try
-                {
-                    using (var stream = _fileSystem.File.Open(
-                        physicalPath,
-                        FileMode.Open,
-                        FileAccess.Read,
-                        FileShare.ReadWrite | FileShare.Delete))
-                    {
-                    }
-
-                    physicalFileExists = true;
-                    return true;
-                }
-                catch (FileNotFoundException)
-                {
-                    return true;
-                }
-                catch (DirectoryNotFoundException)
-                {
-                    return true;
-                }
-                catch (UnauthorizedAccessException)
-                {
-                    return false;
-                }
-                catch (IOException)
-                {
-                    return false;
-                }
-            }
-
-            try
-            {
-                using (var stream = _fileSystem.File.Open(
-                    physicalPath,
-                    FileMode.Open,
-                    FileAccess.Read,
-                    FileShare.ReadWrite | FileShare.Delete))
-                {
-                }
-
-                physicalFileExists = true;
-                return true;
-            }
-            catch (FileNotFoundException)
-            {
-                return true;
-            }
-            catch (DirectoryNotFoundException)
-            {
-                return true;
-            }
-            catch (UnauthorizedAccessException)
-            {
-                return false;
-            }
-            catch (IOException)
-            {
-                return false;
-            }
+            return PhysicalFileProbe.TryConfirm(_fileSystem, physicalPath, out physicalFileExists);
         }
 
         private async Task RollbackProjectionCleanupAsync(

@@ -17,10 +17,11 @@ namespace Locus.Benchmarks
     [SimpleJob(warmupCount: 3, iterationCount: 5)]
     public class TenantManagerBenchmarks : IDisposable
     {
-        private IFileSystem _fileSystem;
-        private TenantManager _managerWithAutoCreate;
-        private TenantManager _managerWithoutAutoCreate;
-        private string _testDirectory;
+        private IFileSystem _fileSystem = null!;
+        private TenantManager _managerWithAutoCreate = null!;
+        private TenantManager _managerWithoutAutoCreate = null!;
+        private TenantManager _managerWithoutCache = null!;
+        private string _testDirectory = null!;
         private int _tenantCounter;
 
         [GlobalSetup]
@@ -46,6 +47,15 @@ namespace Locus.Benchmarks
                 logger,
                 Path.Combine(_testDirectory, "manual"),
                 cacheExpiration: TimeSpan.FromMinutes(5),
+                autoCreateTenants: false);
+
+            // Same metadata root as _managerWithoutAutoCreate, but entries expire immediately so
+            // every lookup takes the real cache-miss path (read the tenant JSON from disk).
+            _managerWithoutCache = new TenantManager(
+                _fileSystem,
+                logger,
+                Path.Combine(_testDirectory, "manual"),
+                cacheExpiration: TimeSpan.Zero,
                 autoCreateTenants: false);
 
             // Pre-create some tenants for cache hit tests
@@ -85,14 +95,10 @@ namespace Locus.Benchmarks
         [Benchmark(Description = "Get tenant (cache miss, no auto-create)")]
         public async Task GetTenantAsync_CacheMiss()
         {
-            try
-            {
-                await _managerWithoutAutoCreate.GetTenantAsync("nonexistent", CancellationToken.None);
-            }
-            catch (Core.Exceptions.TenantNotFoundException)
-            {
-                // Expected
-            }
+            // A seeded tenant that the immediately-expiring cache never serves from memory.
+            var tenant = await _managerWithoutCache.TryGetTenantAsync("existing-0", CancellationToken.None);
+            if (tenant is null)
+                throw new InvalidOperationException("The seeded cache-miss tenant was not found on disk.");
         }
 
         [Benchmark(Description = "Get tenant with auto-create")]

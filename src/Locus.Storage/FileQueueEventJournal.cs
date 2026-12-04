@@ -654,6 +654,9 @@ namespace Locus.Storage
             {
                 using (await AcquireTenantJournalLockAsync(writer.TenantId, writer.Cancellation.Token).ConfigureAwait(false))
                 {
+                    // Durable appends re-open the journal per batch: another instance may have
+                    // atomically replaced queue.log during compaction, and a cached handle would
+                    // keep writing to the replaced file.
                     if (_ackMode == QueueEventJournalAckMode.Durable)
                         CloseTenantAppendStream(writer);
 
@@ -914,8 +917,33 @@ namespace Locus.Storage
         private async Task FlushAppendStreamCoreAsync(TenantWriterState writer, CancellationToken ct)
         {
             var flushStartedAt = Stopwatch.GetTimestamp();
-            if (writer.AppendStream != null)
-                await DurableFileWrite.FlushToDiskAsync(writer.AppendStream, ct).ConfigureAwait(false);
+            var reopenedForFlush = false;
+            if (writer.AppendStream == null)
+            {
+                // The idle timeout closed the append stream, but the bytes were only handed to the
+                // OS. Reopen the journal so this flush actually reaches the device; reporting
+                // success without an fsync would be a false durability signal.
+                if (!_fileSystem.File.Exists(GetJournalPath(writer.TenantId)))
+                {
+                    CompleteAppendFlush(writer, flushStartedAt);
+                    return;
+                }
+
+                EnsureAppendStream(writer);
+                reopenedForFlush = true;
+            }
+
+            try
+            {
+                await DurableFileWrite.FlushToDiskAsync(writer.AppendStream!, ct).ConfigureAwait(false);
+            }
+            finally
+            {
+                // Do not cache a handle that a cross-instance compaction may already have replaced;
+                // the next append reopens any way (the idle timeout closed it before this flush).
+                if (reopenedForFlush)
+                    CloseTenantAppendStream(writer);
+            }
 
             CompleteAppendFlush(writer, flushStartedAt);
         }
@@ -1183,7 +1211,17 @@ namespace Locus.Storage
                     if (BinaryQueueEventJournalCodec.MatchesMagic(prefix, bytesRead))
                         return JournalFormat.BinaryV1;
 
-                    if (bytesRead > 0 && prefix[0] == (byte)'{')
+                    // Skip a UTF-8 BOM before the JSON check: the JSON codec tolerates a BOM per
+                    // line, so treating a BOM'd journal as BinaryV1 would make the scan fail at
+                    // offset 0 and the repair path would truncate the whole journal.
+                    var jsonStart = bytesRead >= 3
+                        && prefix[0] == 0xEF
+                        && prefix[1] == 0xBB
+                        && prefix[2] == 0xBF
+                        ? 3
+                        : 0;
+
+                    if (bytesRead > jsonStart && prefix[jsonStart] == (byte)'{')
                         return JournalFormat.JsonLines;
                 }
             }
@@ -1243,6 +1281,19 @@ namespace Locus.Storage
                         SaveJournalState(tenantId, state);
                         return;
                     }
+                }
+
+                // A journal whose very first record cannot be read is not a "corrupt tail": the
+                // configured format may simply not match the file. Truncating would erase all
+                // records, so leave the file untouched and surface the problem instead.
+                if (expectedLength == 0 && scan.LastValidOffset == 0)
+                {
+                    _logger.LogError(
+                        "Queue journal for tenant {TenantId} does not start with a valid {Format} record; refusing to truncate the file (length {FileLength}). Verify JournalFormat or recover the file manually.",
+                        tenantId,
+                        state.Format,
+                        fileLength);
+                    return;
                 }
 
                 CloseTenantAppendStream(tenantId);

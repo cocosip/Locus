@@ -118,8 +118,17 @@ class Program
         var pool = services.GetRequiredService<IStoragePool>();
         var tenantManager = services.GetRequiredService<ITenantManager>();
 
-        var tenant = await tenantManager.GetTenantAsync("tenant-001", default);
-        if (tenant == null) { WriteError("tenant-001 not found. Ensure AutoCreateTenants = true."); Pause(); return; }
+        ITenantContext tenant;
+        try
+        {
+            tenant = await tenantManager.GetTenantAsync("tenant-001", default);
+        }
+        catch (TenantNotFoundException)
+        {
+            WriteError("tenant-001 not found. Ensure AutoCreateTenants = true.");
+            Pause();
+            return;
+        }
 
         // Write
         var content = $"Hello from Locus! Time={DateTime.UtcNow:O}";
@@ -194,10 +203,14 @@ class Program
         var pool = services.GetRequiredService<IStoragePool>();
         var tenantManager = services.GetRequiredService<ITenantManager>();
 
-        var t1 = await tenantManager.GetTenantAsync("tenant-001", default);
-        var t2 = await tenantManager.GetTenantAsync("tenant-002", default);
-
-        if (t1 == null || t2 == null)
+        ITenantContext t1;
+        ITenantContext t2;
+        try
+        {
+            t1 = await tenantManager.GetTenantAsync("tenant-001", default);
+            t2 = await tenantManager.GetTenantAsync("tenant-002", default);
+        }
+        catch (TenantNotFoundException)
         {
             WriteError("tenant-001 or tenant-002 not found.");
             Pause();
@@ -262,8 +275,17 @@ class Program
         var tenantManager = services.GetRequiredService<ITenantManager>();
         var quotaManager = services.GetRequiredService<IDirectoryQuotaManager>();
 
-        var tenant = await tenantManager.GetTenantAsync("tenant-001", default);
-        if (tenant == null) { WriteError("tenant-001 not found."); Pause(); return; }
+        ITenantContext tenant;
+        try
+        {
+            tenant = await tenantManager.GetTenantAsync("tenant-001", default);
+        }
+        catch (TenantNotFoundException)
+        {
+            WriteError("tenant-001 not found.");
+            Pause();
+            return;
+        }
 
         // Display current global tenant quota (via ITenantQuotaManager)
         var tenantQuotaManager = services.GetRequiredService<ITenantQuotaManager>();
@@ -328,8 +350,12 @@ class Program
         var tenantManager = services.GetRequiredService<ITenantManager>();
 
         // Ensure the disabled tenant exists
-        var tenant = await tenantManager.GetTenantAsync("tenant-disabled", default);
-        if (tenant == null)
+        ITenantContext tenant;
+        try
+        {
+            tenant = await tenantManager.GetTenantAsync("tenant-disabled", default);
+        }
+        catch (TenantNotFoundException)
         {
             WriteWarning("tenant-disabled not found, creating it ...");
             await tenantManager.CreateTenantAsync("tenant-disabled", default);
@@ -337,7 +363,7 @@ class Program
             tenant = await tenantManager.GetTenantAsync("tenant-disabled", default);
         }
 
-        WriteInfo($"Tenant status: {tenant!.Status}");
+        WriteInfo($"Tenant status: {tenant.Status}");
         WriteInfo("Attempting to write to the disabled tenant ...");
 
         try
@@ -356,7 +382,7 @@ class Program
         WriteInfo("Re-enabling tenant ...");
         await tenantManager.EnableTenantAsync("tenant-disabled", default);
         tenant = await tenantManager.GetTenantAsync("tenant-disabled", default);
-        WriteInfo($"Tenant status after enable: {tenant!.Status}");
+        WriteInfo($"Tenant status after enable: {tenant.Status}");
 
         try
         {
@@ -389,8 +415,17 @@ class Program
         var pool = services.GetRequiredService<IStoragePool>();
         var tenantManager = services.GetRequiredService<ITenantManager>();
 
-        var tenant = await tenantManager.GetTenantAsync("tenant-001", default);
-        if (tenant == null) { WriteError("tenant-001 not found."); Pause(); return; }
+        ITenantContext tenant;
+        try
+        {
+            tenant = await tenantManager.GetTenantAsync("tenant-001", default);
+        }
+        catch (TenantNotFoundException)
+        {
+            WriteError("tenant-001 not found.");
+            Pause();
+            return;
+        }
 
         const int fileCount = 12;
         const int workerCount = 4;
@@ -449,8 +484,17 @@ class Program
         var pool = services.GetRequiredService<IStoragePool>();
         var tenantManager = services.GetRequiredService<ITenantManager>();
 
-        var tenant = await tenantManager.GetTenantAsync("tenant-001", default);
-        if (tenant == null) { WriteError("tenant-001 not found."); Pause(); return; }
+        ITenantContext tenant;
+        try
+        {
+            tenant = await tenantManager.GetTenantAsync("tenant-001", default);
+        }
+        catch (TenantNotFoundException)
+        {
+            WriteError("tenant-001 not found.");
+            Pause();
+            return;
+        }
 
         // Write one file
         string fileKey;
@@ -660,20 +704,23 @@ class Program
 
         if (!string.IsNullOrEmpty(toggleId))
         {
-            var t = await tenantManager.GetTenantAsync(toggleId, default);
-            if (t == null)
+            try
+            {
+                var t = await tenantManager.GetTenantAsync(toggleId, default);
+                if (t.Status == TenantStatus.Enabled)
+                {
+                    await tenantManager.DisableTenantAsync(toggleId, default);
+                    WriteOk($"Tenant '{toggleId}' disabled.");
+                }
+                else
+                {
+                    await tenantManager.EnableTenantAsync(toggleId, default);
+                    WriteOk($"Tenant '{toggleId}' enabled.");
+                }
+            }
+            catch (TenantNotFoundException)
             {
                 WriteError($"Tenant '{toggleId}' not found.");
-            }
-            else if (t.Status == TenantStatus.Enabled)
-            {
-                await tenantManager.DisableTenantAsync(toggleId, default);
-                WriteOk($"Tenant '{toggleId}' disabled.");
-            }
-            else
-            {
-                await tenantManager.EnableTenantAsync(toggleId, default);
-                WriteOk($"Tenant '{toggleId}' enabled.");
             }
         }
 

@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
@@ -15,6 +16,7 @@ using System.Threading;
 using System.Threading.Channels;
 using System.Threading.Tasks;
 using Locus.Core.Abstractions;
+using Locus.Core.IO;
 using Locus.Core.Models;
 using Locus.Storage.Statistics;
 using Microsoft.Extensions.Logging;
@@ -59,6 +61,7 @@ namespace Locus.Storage
         private readonly SemaphoreSlim _watcherCacheLock;
         private volatile IReadOnlyList<FileWatcherConfiguration>? _cachedWatchers;
         private long _watchersCacheExpiresAtTicks;
+        private long _watchersCacheVersion;
         private readonly StringComparer _tenantIdComparer;
         private readonly RegexOptions _patternRegexOptions;
 
@@ -88,7 +91,6 @@ namespace Locus.Storage
         private static readonly TimeSpan DefaultImportedHistoryFlushInterval = TimeSpan.FromSeconds(2);
 
         // Locks for configuration operations
-        private readonly ConcurrentDictionary<string, SemaphoreSlim> _watcherLocks;
         private readonly SemaphoreSlim _watcherConfigurationMutationLock;
 
         private static readonly JsonSerializerOptions JsonOptions = new JsonSerializerOptions
@@ -172,7 +174,6 @@ namespace Locus.Storage
             _pendingImportedHistoryWriter = _pendingImportedHistoryChannel.Writer;
             _pendingImportedHistoryReader = _pendingImportedHistoryChannel.Reader;
             _coalescedImportedHistoryOperations = new ConcurrentDictionary<string, ImportedHistoryOperation>(StringComparer.Ordinal);
-            _watcherLocks = new ConcurrentDictionary<string, SemaphoreSlim>();
             _watcherConfigurationMutationLock = new SemaphoreSlim(1, 1);
             _patternMatcherCache = new ConcurrentDictionary<string, PatternMatcherCacheEntry>(StringComparer.Ordinal);
             _autoCreateTenantDirectoryCache = new ConcurrentDictionary<string, AutoCreateTenantDirectoryCacheEntry>(StringComparer.Ordinal);
@@ -785,6 +786,7 @@ namespace Locus.Storage
 
         private void InvalidateWatchersCache()
         {
+            Interlocked.Increment(ref _watchersCacheVersion);
             _cachedWatchers = null;
             Interlocked.Exchange(ref _watchersCacheExpiresAtTicks, 0);
         }
@@ -814,73 +816,53 @@ namespace Locus.Storage
             if (string.IsNullOrWhiteSpace(configuration.WatcherId))
                 configuration.WatcherId = Guid.NewGuid().ToString("N");
 
-            var watcherLock = _watcherLocks.GetOrAdd(configuration.WatcherId, _ => new SemaphoreSlim(1, 1));
-            await watcherLock.WaitAsync(ct);
-
+            await _watcherConfigurationMutationLock.WaitAsync(ct).ConfigureAwait(false);
             try
             {
-                await _watcherConfigurationMutationLock.WaitAsync(ct).ConfigureAwait(false);
-                try
-                {
-                    await ValidateWatcherConfigurationAsync(configuration, ct).ConfigureAwait(false);
+                await ValidateWatcherConfigurationAsync(configuration, ct).ConfigureAwait(false);
 
-                    configuration.CreatedAt = DateTime.UtcNow;
-                    configuration.UpdatedAt = DateTime.UtcNow;
+                configuration.CreatedAt = DateTime.UtcNow;
+                configuration.UpdatedAt = DateTime.UtcNow;
 
-                    await SaveConfigurationAsync(configuration, ct);
-                    InvalidateAutoCreateTenantDirectoryCache(configuration.WatcherId);
-                }
-                finally
-                {
-                    _watcherConfigurationMutationLock.Release();
-                }
-
-                _logger.LogInformation(
-                    "Registered file watcher {WatcherId} for tenant {TenantId} at path {WatchPath}",
-                    configuration.WatcherId, configuration.TenantId, configuration.WatchPath);
+                await SaveConfigurationAsync(configuration, ct);
+                InvalidateAutoCreateTenantDirectoryCache(configuration.WatcherId);
             }
             finally
             {
-                watcherLock.Release();
+                _watcherConfigurationMutationLock.Release();
             }
+
+            _logger.LogInformation(
+                "Registered file watcher {WatcherId} for tenant {TenantId} at path {WatchPath}",
+                configuration.WatcherId, configuration.TenantId, configuration.WatchPath);
         }
 
         /// <inheritdoc/>
         public async Task UpdateWatcherAsync(FileWatcherConfiguration configuration, CancellationToken ct = default)
         {
-            var watcherLock = _watcherLocks.GetOrAdd(configuration.WatcherId, _ => new SemaphoreSlim(1, 1));
-            await watcherLock.WaitAsync(ct);
-
+            await _watcherConfigurationMutationLock.WaitAsync(ct).ConfigureAwait(false);
             try
             {
-                await _watcherConfigurationMutationLock.WaitAsync(ct).ConfigureAwait(false);
-                try
+                var existing = await LoadConfigurationAsync(configuration.WatcherId, ct);
+                if (existing == null)
                 {
-                    var existing = await LoadConfigurationAsync(configuration.WatcherId, ct);
-                    if (existing == null)
-                    {
-                        throw new InvalidOperationException($"Watcher '{configuration.WatcherId}' not found.");
-                    }
-
-                    await ValidateWatcherConfigurationAsync(configuration, ct).ConfigureAwait(false);
-
-                    configuration.CreatedAt = existing.CreatedAt;
-                    configuration.UpdatedAt = DateTime.UtcNow;
-
-                    await SaveConfigurationAsync(configuration, ct);
-                    InvalidateAutoCreateTenantDirectoryCache(configuration.WatcherId);
-                }
-                finally
-                {
-                    _watcherConfigurationMutationLock.Release();
+                    throw new InvalidOperationException($"Watcher '{configuration.WatcherId}' not found.");
                 }
 
-                _logger.LogInformation("Updated file watcher {WatcherId}", configuration.WatcherId);
+                await ValidateWatcherConfigurationAsync(configuration, ct).ConfigureAwait(false);
+
+                configuration.CreatedAt = existing.CreatedAt;
+                configuration.UpdatedAt = DateTime.UtcNow;
+
+                await SaveConfigurationAsync(configuration, ct);
+                InvalidateAutoCreateTenantDirectoryCache(configuration.WatcherId);
             }
             finally
             {
-                watcherLock.Release();
+                _watcherConfigurationMutationLock.Release();
             }
+
+            _logger.LogInformation("Updated file watcher {WatcherId}", configuration.WatcherId);
         }
 
         private async Task ValidateWatcherConfigurationAsync(FileWatcherConfiguration configuration, CancellationToken ct)
@@ -901,6 +883,14 @@ namespace Locus.Storage
                 {
                     throw new InvalidOperationException($"Tenant '{configuration.TenantId}' not found.");
                 }
+            }
+
+            if (configuration.PostImportAction == PostImportAction.Move
+                && string.IsNullOrWhiteSpace(configuration.MoveToDirectory))
+            {
+                throw new ArgumentException(
+                    "MoveToDirectory is required when PostImportAction is Move.",
+                    nameof(configuration));
             }
 
             // Ensure watch path exists (auto-create if missing)
@@ -955,9 +945,7 @@ namespace Locus.Storage
         /// <inheritdoc/>
         public async Task RemoveWatcherAsync(string watcherId, CancellationToken ct = default)
         {
-            var watcherLock = _watcherLocks.GetOrAdd(watcherId, _ => new SemaphoreSlim(1, 1));
-            await watcherLock.WaitAsync(ct);
-
+            await _watcherConfigurationMutationLock.WaitAsync(ct).ConfigureAwait(false);
             try
             {
                 var configPath = GetConfigurationPath(watcherId);
@@ -972,8 +960,7 @@ namespace Locus.Storage
             }
             finally
             {
-                watcherLock.Release();
-                _watcherLocks.TryRemove(watcherId, out _);
+                _watcherConfigurationMutationLock.Release();
             }
         }
 
@@ -1092,6 +1079,10 @@ namespace Locus.Storage
                 if (cached != null && DateTime.UtcNow.Ticks < Interlocked.Read(ref _watchersCacheExpiresAtTicks))
                     return cached;
 
+                // Do not publish a snapshot read before a concurrent save/remove: the invalidation
+                // that follows those mutations must win, otherwise the deleted watcher stays cached
+                // until the TTL expires.
+                var cacheVersion = Interlocked.Read(ref _watchersCacheVersion);
                 var configFiles = _fileSystem.Directory.GetFiles(_configurationRoot, "*.json");
                 var configurations = new List<FileWatcherConfiguration>();
 
@@ -1114,8 +1105,12 @@ namespace Locus.Storage
                 }
 
                 var snapshot = configurations.ToArray();
-                _cachedWatchers = snapshot;
-                Interlocked.Exchange(ref _watchersCacheExpiresAtTicks, DateTime.UtcNow.AddTicks(WatchersCacheTtlTicks).Ticks);
+                if (Interlocked.Read(ref _watchersCacheVersion) == cacheVersion)
+                {
+                    _cachedWatchers = snapshot;
+                    Interlocked.Exchange(ref _watchersCacheExpiresAtTicks, DateTime.UtcNow.AddTicks(WatchersCacheTtlTicks).Ticks);
+                }
+
                 return snapshot;
             }
             finally
@@ -1573,7 +1568,7 @@ namespace Locus.Storage
                 string fileKey;
                 using (importStream)
                 {
-                    var fileName = Path.GetFileName(filePath);
+                    var fileName = _fileSystem.Path.GetFileName(filePath);
                     if (_storagePool is IIdempotentStoragePool idempotentStoragePool)
                     {
                         var operationId = sourceCleanupReservation?.ImportOperationId ?? string.Empty;
@@ -1922,10 +1917,13 @@ namespace Locus.Storage
 
         private void ReleaseImportSlot(string filePath)
         {
-            if (_importedFiles.TryGetValue(filePath, out var currentValue)
-                && string.Equals(currentValue, InFlightImportMarker, StringComparison.Ordinal))
+            // Remove the in-flight marker atomically with the value check so the imported-file
+            // count stays in sync with the dictionary (a plain TryRemove skips the decrement and
+            // lets the prune gate latch open).
+            if (((ICollection<KeyValuePair<string, string>>)_importedFiles)
+                .Remove(new KeyValuePair<string, string>(filePath, InFlightImportMarker)))
             {
-                _importedFiles.TryRemove(filePath, out _);
+                Interlocked.Decrement(ref _importedFilesCount);
             }
         }
 
@@ -2100,41 +2098,53 @@ namespace Locus.Storage
 
         private string ComputeContentSampleHash(string filePath, long fileSize)
         {
-            using (var source = _fileSystem.File.OpenRead(filePath))
-            using (var samples = new MemoryStream(FingerprintSampleSize * 3))
+            // Sample start/middle/end with a single rented buffer and one incremental hash pass.
+            // The positions are de-duplicated in order (a HashSet is not worth an allocation for
+            // three values) and the exact bytes fed to the hash are unchanged, so persisted
+            // fingerprint strings stay byte-for-byte compatible.
+            var start = 0L;
+            var middle = Math.Max(0L, (fileSize - FingerprintSampleSize) / 2L);
+            var end = Math.Max(0L, fileSize - FingerprintSampleSize);
+
+            var buffer = ArrayPool<byte>.Shared.Rent(FingerprintSampleSize);
+            try
             {
-                var positions = new[]
+                using (var source = _fileSystem.File.OpenRead(filePath))
+                using (var sha256 = IncrementalHash.CreateHash(HashAlgorithmName.SHA256))
                 {
-                    0L,
-                    Math.Max(0L, (fileSize - FingerprintSampleSize) / 2L),
-                    Math.Max(0L, fileSize - FingerprintSampleSize)
-                };
-                var buffer = new byte[FingerprintSampleSize];
-                var visitedPositions = new HashSet<long>();
+                    AppendContentSample(source, sha256, buffer, start, fileSize);
+                    if (middle != start)
+                        AppendContentSample(source, sha256, buffer, middle, fileSize);
+                    if (end != start && end != middle)
+                        AppendContentSample(source, sha256, buffer, end, fileSize);
 
-                foreach (var position in positions)
-                {
-                    if (!visitedPositions.Add(position))
-                        continue;
-
-                    source.Position = position;
-                    var remaining = (int)Math.Min(FingerprintSampleSize, Math.Max(0L, fileSize - position));
-                    while (remaining > 0)
-                    {
-                        var read = source.Read(buffer, 0, Math.Min(buffer.Length, remaining));
-                        if (read == 0)
-                            break;
-
-                        samples.Write(buffer, 0, read);
-                        remaining -= read;
-                    }
+                    return Convert.ToBase64String(sha256.GetHashAndReset());
                 }
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(buffer);
+            }
+        }
 
-                using (var sha256 = SHA256.Create())
-                {
-                    var hash = sha256.ComputeHash(samples.ToArray());
-                    return Convert.ToBase64String(hash);
-                }
+        private static void AppendContentSample(
+            Stream source,
+            IncrementalHash sha256,
+            byte[] buffer,
+            long position,
+            long fileSize)
+        {
+            source.Position = position;
+            var remaining = (int)Math.Min(FingerprintSampleSize, Math.Max(0L, fileSize - position));
+            while (remaining > 0)
+            {
+                // The rented buffer can be larger than the requested sample size.
+                var read = source.Read(buffer, 0, Math.Min(FingerprintSampleSize, remaining));
+                if (read == 0)
+                    break;
+
+                sha256.AppendData(buffer, 0, read);
+                remaining -= read;
             }
         }
 
@@ -2360,12 +2370,10 @@ namespace Locus.Storage
 
         private async Task UpdateWatcherStatusAsync(string watcherId, bool enabled, CancellationToken ct = default)
         {
-            var watcherLock = _watcherLocks.GetOrAdd(watcherId, _ => new SemaphoreSlim(1, 1));
-            await watcherLock.WaitAsync(ct);
-
+            await _watcherConfigurationMutationLock.WaitAsync(ct).ConfigureAwait(false);
             try
             {
-                var configuration = await LoadConfigurationAsync(watcherId, ct);
+                var configuration = await LoadConfigurationAsync(watcherId, ct).ConfigureAwait(false);
                 if (configuration == null)
                 {
                     throw new InvalidOperationException($"Watcher '{watcherId}' not found.");
@@ -2374,16 +2382,16 @@ namespace Locus.Storage
                 configuration.Enabled = enabled;
                 configuration.UpdatedAt = DateTime.UtcNow;
 
-                await SaveConfigurationAsync(configuration, ct);
-
-                _logger.LogInformation(
-                    "Watcher {WatcherId} {Status}",
-                    watcherId, enabled ? "enabled" : "disabled");
+                await SaveConfigurationAsync(configuration, ct).ConfigureAwait(false);
             }
             finally
             {
-                watcherLock.Release();
+                _watcherConfigurationMutationLock.Release();
             }
+
+            _logger.LogInformation(
+                "Watcher {WatcherId} {Status}",
+                watcherId, enabled ? "enabled" : "disabled");
         }
 
         private async Task<FileWatcherConfiguration?> LoadConfigurationAsync(string watcherId, CancellationToken ct = default)
@@ -2419,7 +2427,7 @@ namespace Locus.Storage
                 using (var stream = _fileSystem.File.Create(tempPath))
                 {
                     await JsonSerializer.SerializeAsync(stream, configuration, JsonOptions, ct);
-                    await stream.FlushAsync(ct);
+                    await DurableFileWrite.FlushToDiskAsync(stream, ct).ConfigureAwait(false);
                 }
 
                 if (_fileSystem.File.Exists(configPath))
@@ -2606,7 +2614,7 @@ namespace Locus.Storage
         {
             try
             {
-                if (_fileSystem.GetType().FullName?.IndexOf("MockFileSystem", StringComparison.OrdinalIgnoreCase) < 0)
+                if (_fileSystem.GetType() == typeof(System.IO.Abstractions.FileSystem))
                 {
                     return new FileStream(
                         filePath,

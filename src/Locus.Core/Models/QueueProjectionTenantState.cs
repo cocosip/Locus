@@ -18,7 +18,8 @@ namespace Locus.Core.Models
         public long CursorOffset { get; set; }
 
         /// <summary>
-        /// Gets or sets the current journal size in bytes.
+        /// Gets or sets the journal tail offset in bytes. Offsets are absolute across compactions,
+        /// so this is not the current file length; subtract the compaction base to obtain it.
         /// </summary>
         public long JournalSizeBytes { get; set; }
 

@@ -16,14 +16,9 @@ namespace Locus.FileSystem
             description: "Bytes requested per LocalFileSystemVolume write.");
 
         public static void RecordWrite(
-            string volumeId,
+            KeyValuePair<string, object?>[] tags,
             long? bytes)
         {
-            var tags = new[]
-            {
-                new KeyValuePair<string, object?>("volume_id", volumeId),
-            };
-
             WriteCounter.Add(1, tags);
             if (bytes.HasValue && bytes.Value >= 0)
                 WriteBytesHistogram.Record(bytes.Value, tags);

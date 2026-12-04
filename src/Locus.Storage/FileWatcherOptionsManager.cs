@@ -103,12 +103,16 @@ namespace Locus.Storage
                     $"MaxParallelWatcherScans ({options.MaxParallelWatcherScans}) must be greater than zero.");
             }
 
+            // Store a snapshot, never the caller's live reference: later mutations of the caller's
+            // object must not silently change the cached configuration.
+            var snapshot = CloneOptions(options);
+
             await _lock.WaitAsync(ct);
             try
             {
-                await SaveOptionsAsync(options, ct);
-                _cachedOptions = options;
-                _logger.LogInformation("File watcher options updated. Enabled: {Enabled}", options.Enabled);
+                await SaveOptionsAsync(snapshot, ct);
+                _cachedOptions = snapshot;
+                _logger.LogInformation("File watcher options updated. Enabled: {Enabled}", snapshot.Enabled);
             }
             finally
             {
@@ -126,8 +130,10 @@ namespace Locus.Storage
                 return;
             }
 
-            options.Enabled = true;
-            await UpdateOptionsAsync(options, ct);
+            // Mutate a clone so a failed save cannot leave the cached instance disagreeing with disk.
+            var updated = CloneOptions(options);
+            updated.Enabled = true;
+            await UpdateOptionsAsync(updated, ct);
             _logger.LogInformation("File watcher service enabled");
         }
 
@@ -141,8 +147,10 @@ namespace Locus.Storage
                 return;
             }
 
-            options.Enabled = false;
-            await UpdateOptionsAsync(options, ct);
+            // Mutate a clone so a failed save cannot leave the cached instance disagreeing with disk.
+            var updated = CloneOptions(options);
+            updated.Enabled = false;
+            await UpdateOptionsAsync(updated, ct);
             _logger.LogInformation("File watcher service disabled");
         }
 

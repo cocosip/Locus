@@ -2,7 +2,6 @@
 using System;
 using System.IO;
 using System.IO.Abstractions;
-using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using BenchmarkDotNet.Attributes;
@@ -13,8 +12,9 @@ using Microsoft.Extensions.Logging.Abstractions;
 namespace Locus.Benchmarks
 {
     /// <summary>
-    /// Benchmarks for the current JSONL queue.log journal implementation.
-    /// These establish a local baseline before evaluating any binary log format.
+    /// Benchmarks for the queue.log journal implementation, measured for every supported
+    /// <see cref="JournalFormat"/> so the JSONL baseline and the binary log format are compared
+    /// under identical conditions.
     /// </summary>
     [MemoryDiagnoser]
     [SimpleJob(warmupCount: 2, iterationCount: 6)]
@@ -24,6 +24,9 @@ namespace Locus.Benchmarks
         private string _rootDirectory = string.Empty;
         private FileQueueEventJournal _journal = null!;
         private int _sequence;
+
+        [Params(JournalFormat.JsonLines, JournalFormat.BinaryV1)]
+        public JournalFormat Format { get; set; }
 
         [Params(QueueEventJournalAckMode.Durable, QueueEventJournalAckMode.Balanced, QueueEventJournalAckMode.Async)]
         public QueueEventJournalAckMode AckMode { get; set; }
@@ -51,7 +54,7 @@ namespace Locus.Benchmarks
                 new QueueEventJournalOptions
                 {
                     QueueDirectory = Path.Combine(_rootDirectory, "queue"),
-                    JournalFormat = JournalFormat.JsonLines,
+                    JournalFormat = Format,
                     StateFlushDebounce = TimeSpan.FromSeconds(1),
                     AckMode = AckMode,
                     Linger = TimeSpan.FromMilliseconds(LingerMs),
@@ -131,6 +134,9 @@ namespace Locus.Benchmarks
         private FileQueueEventJournal _journal = null!;
         private int _sequence;
 
+        [Params(JournalFormat.JsonLines, JournalFormat.BinaryV1)]
+        public JournalFormat Format { get; set; }
+
         [Params(QueueEventJournalAckMode.Durable, QueueEventJournalAckMode.Balanced)]
         public QueueEventJournalAckMode AckMode { get; set; }
 
@@ -163,7 +169,7 @@ namespace Locus.Benchmarks
                 new QueueEventJournalOptions
                 {
                     QueueDirectory = Path.Combine(_rootDirectory, "queue"),
-                    JournalFormat = JournalFormat.JsonLines,
+                    JournalFormat = Format,
                     StateFlushDebounce = TimeSpan.FromSeconds(1),
                     AckMode = AckMode,
                     Linger = TimeSpan.FromMilliseconds(LingerMs),

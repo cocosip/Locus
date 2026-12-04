@@ -593,8 +593,6 @@ CREATE TABLE IF NOT EXISTS files (
         private const string FilesIndexDdl = @"
 CREATE INDEX IF NOT EXISTS idx_files_status ON files(status);
 CREATE INDEX IF NOT EXISTS idx_files_created_at ON files(created_at);
-CREATE INDEX IF NOT EXISTS idx_files_available_at ON files(available_for_processing_at);
-CREATE INDEX IF NOT EXISTS idx_files_completed_at ON files(completed_at);
 CREATE INDEX IF NOT EXISTS idx_files_tenant_status_completed_at ON files(tenant_id, status, completed_at, file_key);
 CREATE INDEX IF NOT EXISTS idx_files_tenant_status_last_failed_at ON files(tenant_id, status, last_failed_at, file_key);
 CREATE INDEX IF NOT EXISTS idx_files_tenant_status_created_at ON files(tenant_id, status, created_at, file_key);
@@ -644,7 +642,7 @@ CREATE INDEX IF NOT EXISTS idx_files_tenant_created_at_file_key ON files(tenant_
                     }
                     catch (Exception ex) when (IsRecoverableDatabaseException(ex))
                     {
-                        DisposeOpenConnection(conn, tid, "initialization");
+                        SqliteTenantDatabase.DisposeQuietly(_logger, conn, "metadata database", tid, "initialization");
 
                         // Database is corrupted during initialization - attempt automatic recovery.
                         // IMPORTANT: Do NOT call BeginDatabaseRebuildAsync here - it acquires _tenantLocks[tid],
@@ -684,7 +682,7 @@ CREATE INDEX IF NOT EXISTS idx_files_tenant_created_at_file_key ON files(tenant_
                             }
                             catch
                             {
-                                DisposeOpenConnection(recoveredConn, tid, "recovery");
+                                SqliteTenantDatabase.DisposeQuietly(_logger, recoveredConn, "metadata database", tid, "recovery");
                                 throw;
                             }
                         }
@@ -697,7 +695,7 @@ CREATE INDEX IF NOT EXISTS idx_files_tenant_created_at_file_key ON files(tenant_
                     catch
                     {
                         // Open succeeded, but startup loading (or another factory step) failed.
-                        DisposeOpenConnection(conn, tid, "initialization");
+                        SqliteTenantDatabase.DisposeQuietly(_logger, conn, "metadata database", tid, "initialization");
                         throw;
                     }
                 }, LazyThreadSafetyMode.ExecutionAndPublication));
@@ -728,33 +726,6 @@ CREATE INDEX IF NOT EXISTS idx_files_tenant_created_at_file_key ON files(tenant_
             return _fileSystem.Path.Combine(GetTenantDirectoryPath(tenantId), "metadata.db");
         }
 
-        private void EnsureWritableDatabaseArtifacts(string dbPath)
-        {
-            ClearReadOnlyAttributeIfNeeded(dbPath);
-            ClearReadOnlyAttributeIfNeeded(dbPath + "-wal");
-            ClearReadOnlyAttributeIfNeeded(dbPath + "-shm");
-        }
-
-        private void ClearReadOnlyAttributeIfNeeded(string path)
-        {
-            if (!_fileSystem.File.Exists(path))
-                return;
-
-            try
-            {
-                var fileInfo = _fileSystem.FileInfo.New(path);
-                if (!fileInfo.IsReadOnly)
-                    return;
-
-                fileInfo.IsReadOnly = false;
-                _logger.LogWarning("Cleared read-only attribute from SQLite file: {Path}", path);
-            }
-            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is NotSupportedException)
-            {
-                _logger.LogWarning(ex, "Failed to clear read-only attribute from SQLite file: {Path}", path);
-            }
-        }
-
         private InvalidOperationException CreateReadonlyDatabaseException(string dbPath, SqliteException ex)
         {
             var directory = _fileSystem.Path.GetDirectoryName(dbPath) ?? _metadataDirectory;
@@ -776,7 +747,7 @@ CREATE INDEX IF NOT EXISTS idx_files_tenant_created_at_file_key ON files(tenant_
         {
             SqliteConnection? conn = null;
 
-            EnsureWritableDatabaseArtifacts(dbPath);
+            SqliteTenantDatabase.EnsureWritableArtifacts(_fileSystem, _logger, dbPath);
 
             try
             {
@@ -2610,6 +2581,13 @@ WHERE tenant_id = @tenant_id
                 throw new ArgumentException("TenantId cannot be empty", nameof(tenantId));
 
             ct.ThrowIfCancellationRequested();
+
+            // The listing merges SQLite rows with the hot overlay, so pending write-behind rows for
+            // this tenant must be flushed first (same contract as the paged overload). Done before
+            // the database lock to keep the drain/database lock order.
+            if (_enableBackgroundPersistence)
+                DrainPersistenceQueueForTenant(tenantId);
+
             lock (GetDatabaseLock(tenantId))
             {
                 var conn = GetDatabase(tenantId);
@@ -2619,9 +2597,13 @@ WHERE tenant_id = @tenant_id
                       ORDER BY created_at ASC, file_key ASC;",
                     new { tenantId },
                     buffered: true);
-                var byFileKey = rows
-                    .Select(row => row.ToFileMetadata())
-                    .ToDictionary(metadata => metadata.FileKey, StringComparer.Ordinal);
+                var byFileKey = new Dictionary<string, FileMetadata>(StringComparer.Ordinal);
+                foreach (var row in rows)
+                {
+                    var metadata = row.ToFileMetadata();
+                    byFileKey[metadata.FileKey] = metadata;
+                }
+
                 if (_activeFiles.TryGetValue(tenantId, out var cache))
                 {
                     foreach (var hotMetadata in cache.Values)
@@ -2631,7 +2613,6 @@ WHERE tenant_id = @tenant_id
                 var results = byFileKey.Values
                     .OrderBy(metadata => metadata.CreatedAt)
                     .ThenBy(metadata => metadata.FileKey, StringComparer.Ordinal)
-                    .Select(metadata => metadata.Clone())
                     .ToList();
                 return Task.FromResult<IEnumerable<FileMetadata>>(results);
             }
@@ -3282,7 +3263,6 @@ LIMIT @limit;";
         // (e.g. files that were deleted between index insertion and cleanup scan).
         // Stale entries that are not processed this cycle will be retried on the next cleanup run.
         private const int MaxStatusIndexStaleSkipsPerCall = 500;
-        private const int MaxStatusIndexDeferredSkipsPerCall = 500;
         private const int MaxStatusIndexCandidatesPerCall = 5_000;
 
         private IReadOnlyList<FileMetadata> GetStatusBatchFromIndex(
@@ -3292,9 +3272,7 @@ LIMIT @limit;";
             FileProcessingStatus expectedStatus,
             ConcurrentDictionary<string, StatusTimestampIndex> indexMap,
             ConcurrentDictionary<string, object> lockMap,
-            Func<FileMetadata, DateTime?> timestampSelector,
-            Func<FileMetadata, bool>? additionalPredicate = null,
-            ISet<string>? excludedFileKeys = null)
+            Func<FileMetadata, DateTime?> timestampSelector)
         {
             if (!indexMap.TryGetValue(tenantId, out var index) || index.Count == 0)
                 return Array.Empty<FileMetadata>();
@@ -3305,11 +3283,8 @@ LIMIT @limit;";
             var restoreEntries = new List<StatusTimestampEntry>(limit);
             var selectedKeys = new HashSet<string>(StringComparer.Ordinal);
             var staleSkips = 0;
-            var deferredSkips = 0;
             var examined = 0;
-            var maxCandidates = Math.Max(
-                MaxStatusIndexCandidatesPerCall,
-                limit + (excludedFileKeys?.Count ?? 0) + 64);
+            var maxCandidates = Math.Max(MaxStatusIndexCandidatesPerCall, limit + 64);
 
             // First lock section: dequeue candidates and validate them.
             // Valid entries (added to results) are collected in restoreEntries so they can be
@@ -3356,26 +3331,6 @@ LIMIT @limit;";
                     }
 
                     if (!selectedKeys.Add(candidate.FileKey))
-                    {
-                        staleSkips++;
-                        continue;
-                    }
-
-                    if (excludedFileKeys != null && excludedFileKeys.Contains(candidate.FileKey))
-                    {
-                        deferredSkips++;
-                        restoreEntries.Add(candidate);
-
-                        if (deferredSkips >= MaxStatusIndexDeferredSkipsPerCall
-                            && results.Count > 0)
-                        {
-                            break;
-                        }
-
-                        continue;
-                    }
-
-                    if (additionalPredicate != null && !additionalPredicate(metadata))
                     {
                         staleSkips++;
                         continue;
@@ -3838,18 +3793,25 @@ LIMIT @limit;";
         }
 
         /// <summary>
-        /// Gets all file metadata (for maintenance operations).
+        /// Gets all file metadata across tenants, including cold rows stored only in SQLite.
         /// </summary>
-        public Task<IEnumerable<FileMetadata>> GetAllAsync(CancellationToken ct = default)
+        /// <remarks>
+        /// This walks every known tenant and drains its pending write-behind queue, so it is an
+        /// O(total rows) maintenance operation. Prefer <see cref="GetByTenantAsync(string, int, int, CancellationToken)"/>
+        /// for request paths.
+        /// </remarks>
+        public async Task<IEnumerable<FileMetadata>> GetAllAsync(CancellationToken ct = default)
         {
+            var tenantIds = await GetAllTenantIdsAsync(ct).ConfigureAwait(false);
             var results = new List<FileMetadata>();
 
-            foreach (var kvp in _activeFiles)
+            foreach (var tenantId in tenantIds)
             {
-                results.AddRange(kvp.Value.Values.Select(m => m.Clone()));
+                ct.ThrowIfCancellationRequested();
+                results.AddRange(await GetByTenantAsync(tenantId, ct).ConfigureAwait(false));
             }
 
-            return Task.FromResult<IEnumerable<FileMetadata>>(results);
+            return results;
         }
 
         /// <summary>
@@ -3892,7 +3854,7 @@ LIMIT @limit;";
                     }
 
                     // Step 2: run VACUUM on a fresh dedicated connection.
-                    EnsureWritableDatabaseArtifacts(dbPath);
+                    SqliteTenantDatabase.EnsureWritableArtifacts(_fileSystem, _logger, dbPath);
 
                     var vacuumConnStr = _sqliteOptions.BuildConnectionString(dbPath);
                     using (var vacuumConn = new SqliteConnection(vacuumConnStr))
@@ -3974,49 +3936,6 @@ LIMIT @limit;";
         }
 
         /// <summary>
-        /// Deletes SQLite WAL and SHM sidecar files for a given database path.
-        /// Called after deleting a corrupted database so the new database starts clean.
-        /// </summary>
-        private void DeleteSidecarFiles(string dbPath)
-        {
-            foreach (var suffix in new[] { "-wal", "-shm" })
-            {
-                var sidecarPath = dbPath + suffix;
-                if (_fileSystem.File.Exists(sidecarPath))
-                {
-                    try
-                    {
-                        _fileSystem.File.Delete(sidecarPath);
-                        _logger.LogInformation("Deleted SQLite sidecar file: {Path}", sidecarPath);
-                    }
-                    catch (Exception ex)
-                    {
-                        _logger.LogWarning(ex, "Failed to delete SQLite sidecar file: {Path}", sidecarPath);
-                    }
-                }
-            }
-        }
-
-        private void DisposeOpenConnection(SqliteConnection? conn, string tenantId, string phase)
-        {
-            if (conn == null)
-                return;
-
-            try
-            {
-                conn.Dispose();
-            }
-            catch (Exception disposeEx)
-            {
-                _logger.LogWarning(
-                    disposeEx,
-                    "Error disposing SQLite connection during {Phase} recovery for tenant {TenantId}",
-                    phase,
-                    tenantId);
-            }
-        }
-
-        /// <summary>
         /// Checks whether an exception indicates database corruption that requires a rebuild.
         /// Only SQLITE_CORRUPT (11) and SQLITE_NOTADB (26) qualify; transient I/O failures are
         /// retried by <see cref="ExecuteBatchWithTransientRetryNoLock"/> instead of deleting data.
@@ -4043,23 +3962,11 @@ LIMIT @limit;";
         /// </summary>
         private SqliteConnection OpenWithTransientRetry(string dbPath, string tenantId)
         {
-            for (var attempt = 1; ; attempt++)
-            {
-                try
-                {
-                    return OpenAndInitializeConnection(dbPath);
-                }
-                catch (Exception ex) when (IsTransientDatabaseException(ex) && attempt < TransientRetryAttempts)
-                {
-                    _logger.LogWarning(
-                        ex,
-                        "Transient SQLite failure opening metadata database for tenant {TenantId} (attempt {Attempt}/{MaxAttempts}); retrying.",
-                        tenantId,
-                        attempt,
-                        TransientRetryAttempts);
-                    Thread.Sleep(50 * attempt);
-                }
-            }
+            return SqliteTenantDatabase.OpenWithTransientRetry(
+                _logger,
+                "metadata database",
+                tenantId,
+                () => OpenAndInitializeConnection(dbPath));
         }
 
         /// <summary>
@@ -4134,19 +4041,11 @@ LIMIT @limit;";
                 _processingByStartTime.TryRemove(tenantId, out _);
                 _processingByStartTimeLocks.TryRemove(tenantId, out _);
 
-                EnsureWritableDatabaseArtifacts(dbPath);
-
-                var backupPath = $"{dbPath}.corrupted.{DateTime.UtcNow:yyyyMMddHHmmss}";
-                _fileSystem.File.Copy(dbPath, backupPath, overwrite: true);
-                _logger.LogInformation("Backed up corrupted database: {BackupPath}", backupPath);
-
-                _fileSystem.File.Delete(dbPath);
-                _logger.LogInformation("Deleted corrupted database: {DatabasePath}", dbPath);
-
-                // Also delete SQLite WAL and SHM sidecar files so the new database starts clean.
-                DeleteSidecarFiles(dbPath);
-
-                return backupPath;
+                return SqliteTenantDatabase.BackupAndDeleteCorrupted(
+                    _fileSystem,
+                    _logger,
+                    dbPath,
+                    "metadata database");
             }
         }
 
@@ -4255,19 +4154,12 @@ LIMIT @limit;";
                     _processingByStartTime.TryRemove(tenantId, out _);
                     _processingByStartTimeLocks.TryRemove(tenantId, out _);
 
-                    EnsureWritableDatabaseArtifacts(dbPath);
-
-                    // Step 4: Backup corrupted database
-                    backupPath = $"{dbPath}.corrupted.{DateTime.UtcNow:yyyyMMddHHmmss}";
-                    _fileSystem.File.Copy(dbPath, backupPath, overwrite: true);
-                    _logger.LogInformation("Backed up corrupted database: {BackupPath}", backupPath);
-
-                    // Step 5: Delete corrupted database
-                    _fileSystem.File.Delete(dbPath);
-                    _logger.LogInformation("Deleted corrupted database: {DatabasePath}", dbPath);
-
-                    // Also delete SQLite WAL and SHM sidecar files so the new database starts clean.
-                    DeleteSidecarFiles(dbPath);
+                    // Step 4: Back up and delete the corrupted database, including WAL/SHM sidecars.
+                    backupPath = SqliteTenantDatabase.BackupAndDeleteCorrupted(
+                        _fileSystem,
+                        _logger,
+                        dbPath,
+                        "metadata database")!;
                 }
 
                 return new DatabaseRebuildLockHandle(this, tenantId, backupPath);
@@ -4855,7 +4747,7 @@ LIMIT @limit;";
         private void ReopenDatabaseConnectionNoLock(string tenantId)
         {
             if (_databases.TryRemove(tenantId, out var lazyConn) && lazyConn.IsValueCreated)
-                DisposeOpenConnection(lazyConn.Value, tenantId, "nested transaction recovery");
+                SqliteTenantDatabase.DisposeQuietly(_logger, lazyConn.Value, "metadata database", tenantId, "nested transaction recovery");
         }
 
         private void RecoverCorruptedDatabaseAndReplayBatchNoLock(string tenantId, IReadOnlyList<PersistenceOperation> ops)
@@ -4911,15 +4803,15 @@ LIMIT @limit;";
             var dbPath = GetDatabasePath(tenantId);
 
             if (_databases.TryRemove(tenantId, out var lazyConn) && lazyConn.IsValueCreated)
-                DisposeOpenConnection(lazyConn.Value, tenantId, "runtime corruption recovery");
+                SqliteTenantDatabase.DisposeQuietly(_logger, lazyConn.Value, "metadata database", tenantId, "runtime corruption recovery");
 
             if (!_fileSystem.File.Exists(dbPath))
             {
-                DeleteSidecarFiles(dbPath);
+                SqliteTenantDatabase.DeleteSidecarFiles(_fileSystem, _logger, dbPath);
                 return null;
             }
 
-            EnsureWritableDatabaseArtifacts(dbPath);
+            SqliteTenantDatabase.EnsureWritableArtifacts(_fileSystem, _logger, dbPath);
 
             var backupPath = $"{dbPath}.corrupted.{DateTime.UtcNow:yyyyMMddHHmmss}";
             _fileSystem.File.Copy(dbPath, backupPath, overwrite: true);
@@ -4928,7 +4820,7 @@ LIMIT @limit;";
             _fileSystem.File.Delete(dbPath);
             _logger.LogInformation("Deleted corrupted database during runtime recovery: {DatabasePath}", dbPath);
 
-            DeleteSidecarFiles(dbPath);
+            SqliteTenantDatabase.DeleteSidecarFiles(_fileSystem, _logger, dbPath);
             return backupPath;
         }
 
@@ -5209,14 +5101,20 @@ ON CONFLICT(file_key) DO UPDATE SET
             // Atomically replace both the generations map and the pending queue so that
             // concurrent callers that already hold a reference to the old instances
             // continue to operate correctly (their entries are validated on dequeue).
-            _pendingGenerations.TryUpdate(tenantId, newGenerations, existingGenerations);
+            // Only swap the queue when the generation map was swapped too: rebuilding entries with
+            // generation 1 while a newer map (with incremented generations) is installed would make
+            // every rebuilt entry fail IsGenerationCurrent on dequeue.
+            var generationsSwapped = _pendingGenerations.TryUpdate(tenantId, newGenerations, existingGenerations);
 
             // TryUpdate atomically replaces the queue only if _pendingKeys[tenantId] still
             // points to the same instance we observed earlier (i.e., `queue`).  This narrows
             // the race window: if a concurrent AddOrUpdateAsync already swapped in a newer
             // queue, we leave it untouched rather than silently discarding newly enqueued keys.
-            var newQueue = new ConcurrentQueue<PendingQueueEntry>(readyEntries);
-            _pendingKeys.TryUpdate(tenantId, newQueue, queue);
+            if (generationsSwapped)
+            {
+                var newQueue = new ConcurrentQueue<PendingQueueEntry>(readyEntries);
+                _pendingKeys.TryUpdate(tenantId, newQueue, queue);
+            }
 
             if (delayedItems.Count == 0)
             {

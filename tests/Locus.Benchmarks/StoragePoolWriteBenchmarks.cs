@@ -29,13 +29,13 @@ namespace Locus.Benchmarks
         [Params(102400, 1048576, 10485760)]
         public int FileSize { get; set; }
 
-        private IFileSystem _fileSystem;
-        private MetadataRepository _metadataRepository;
-        private DirectoryQuotaRepository _quotaRepository;
-        private StoragePool _storagePool;
-        private ITenantContext _tenant;
-        private string _testDirectory;
-        private byte[] _fileContent;
+        private IFileSystem _fileSystem = null!;
+        private MetadataRepository _metadataRepository = null!;
+        private DirectoryQuotaRepository _quotaRepository = null!;
+        private StoragePool _storagePool = null!;
+        private ITenantContext _tenant = null!;
+        private string _testDirectory = null!;
+        private byte[] _fileContent = null!;
 
         [GlobalSetup]
         public async Task Setup()
@@ -148,13 +148,13 @@ namespace Locus.Benchmarks
     {
         private const int FileSizeBytes = 1048576; // 1 MB — typical DICOM CT slice
 
-        private IFileSystem _fileSystem;
-        private MetadataRepository _metadataRepository;
-        private DirectoryQuotaRepository _quotaRepository;
-        private StoragePool _storagePool;
-        private ITenantContext _tenant;
-        private string _testDirectory;
-        private byte[] _fileContent;
+        private IFileSystem _fileSystem = null!;
+        private MetadataRepository _metadataRepository = null!;
+        private DirectoryQuotaRepository _quotaRepository = null!;
+        private StoragePool _storagePool = null!;
+        private ITenantContext _tenant = null!;
+        private string _testDirectory = null!;
+        private byte[] _fileContent = null!;
 
         [GlobalSetup]
         public async Task Setup()

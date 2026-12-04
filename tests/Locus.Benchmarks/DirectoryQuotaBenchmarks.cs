@@ -4,6 +4,7 @@ using System.IO.Abstractions;
 using System.Threading;
 using System.Threading.Tasks;
 using BenchmarkDotNet.Attributes;
+using Locus.Core.Abstractions;
 using Locus.Storage;
 using Locus.Storage.Data;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -18,10 +19,10 @@ namespace Locus.Benchmarks
     [SimpleJob(warmupCount: 3, iterationCount: 5)]
     public class DirectoryQuotaBenchmarks : IDisposable
     {
-        private IFileSystem _fileSystem;
-        private DirectoryQuotaRepository _repository;
-        private DirectoryQuotaManager _manager;
-        private string _testDirectory;
+        private IFileSystem _fileSystem = null!;
+        private DirectoryQuotaRepository _repository = null!;
+        private DirectoryQuotaManager _manager = null!;
+        private string _testDirectory = null!;
         private readonly string _tenantId = "benchmark-tenant";
 
         [GlobalSetup]
@@ -42,7 +43,6 @@ namespace Locus.Benchmarks
             _manager.CanAddFileAsync(_tenantId, "/bench-dir-no-limit", CancellationToken.None).GetAwaiter().GetResult();
             _manager.CanAddFileAsync(_tenantId, "/bench-dir-with-limit", CancellationToken.None).GetAwaiter().GetResult();
             _manager.IncrementFileCountAsync(_tenantId, "/bench-dir-increment", CancellationToken.None).GetAwaiter().GetResult();
-            _manager.IncrementFileCountAsync(_tenantId, "/bench-dir-decrement", CancellationToken.None).GetAwaiter().GetResult();
             _manager.SetLimitAsync(_tenantId, "/bench-dir-setlimit", 100, CancellationToken.None).GetAwaiter().GetResult();
             _manager.IncrementFileCountAsync(_tenantId, "/bench-dir-getcount", CancellationToken.None).GetAwaiter().GetResult();
         }
@@ -69,7 +69,7 @@ namespace Locus.Benchmarks
         [Benchmark(Description = "Check can add file (with limit, under quota)")]
         public async Task CanAddFileAsync_WithLimit()
         {
-            // Use fixed path — SetLimitAsync is called in IterationSetup, not here
+            // Use fixed path — the limit is set in GlobalSetup, not here
             await _manager.CanAddFileAsync(_tenantId, "/bench-dir-with-limit", CancellationToken.None);
         }
 
@@ -80,11 +80,21 @@ namespace Locus.Benchmarks
             await _manager.IncrementFileCountAsync(_tenantId, "/bench-dir-increment", CancellationToken.None);
         }
 
+        [IterationSetup(Target = nameof(DecrementFileCountAsync))]
+        public async Task SeedFileCountForDecrementAsync()
+        {
+            // IncrementFileCountAsync only takes a reservation; the real decrement path (projected
+            // count > 0, no reservations) would otherwise clamp at zero after the first invocation
+            // of an iteration. Seed a large exact count through the reconciliation API so every
+            // measured call takes the projected-count decrement.
+            await ((IDirectoryQuotaReconciliationManager)_manager)
+                .SetFileCountAsync(_tenantId, "/bench-dir-decrement", int.MaxValue, CancellationToken.None);
+        }
+
         [Benchmark(Description = "Decrement file count")]
         public async Task DecrementFileCountAsync()
         {
-            // Pre-increment to keep count positive, then decrement
-            await _manager.IncrementFileCountAsync(_tenantId, "/bench-dir-decrement", CancellationToken.None);
+            // The count is seeded per iteration in SeedFileCountForDecrementAsync.
             await _manager.DecrementFileCountAsync(_tenantId, "/bench-dir-decrement", CancellationToken.None);
         }
 
