@@ -1,14 +1,19 @@
 <Project>
   <PropertyGroup>
     <ManagePackageVersionsCentrally>true</ManagePackageVersionsCentrally>
-    <CentralPackageTransitivePinningEnabled>true</CentralPackageTransitivePinningEnabled>
+    <!-- Off on purpose: transitive pinning copies every PackageVersion in the graph into the packed nuspec,
+         so a library that only uses Microsoft.Extensions.*.Abstractions would also declare the implementation
+         packages and System.Diagnostics.DiagnosticSource. Version floors are enforced by direct references. -->
+    <CentralPackageTransitivePinningEnabled>false</CentralPackageTransitivePinningEnabled>
   </PropertyGroup>
 
   <!-- Default line: netstandard2.0 and net10.0. Bounded ranges keep consumer conflicts low and avoid cross-major asset mismatches. -->
   <PropertyGroup>
     <LocusMicrosoftVersionRange>[10.0.0,11.0.0)</LocusMicrosoftVersionRange>
     <LocusSqliteVersionRange>[10.0.0,11.0.0)</LocusSqliteVersionRange>
-    <LocusSqliteBundleVersion>[2.1.14,3.0.0)</LocusSqliteBundleVersion>
+    <!-- Third-party native/ORM packages use open lower-bound ranges: an upper bound turns into a hard conflict
+         when another package (an ORM, a test host) already resolves a newer major. -->
+    <LocusSqliteBundleVersion>[2.1.14,)</LocusSqliteBundleVersion>
   </PropertyGroup>
 
   <!-- net9.0: lower the floor to the 9.0 line instead of pinning the latest patch. -->
@@ -19,7 +24,7 @@
 
   <!-- net10.0 keeps the newer SQLitePCLRaw major. -->
   <PropertyGroup Condition="'$(TargetFramework)' == 'net10.0'">
-    <LocusSqliteBundleVersion>[3.0.5,4.0.0)</LocusSqliteBundleVersion>
+    <LocusSqliteBundleVersion>[3.0.0,)</LocusSqliteBundleVersion>
   </PropertyGroup>
 
   <!-- Shared line for netstandard2.0, net9.0 and net10.0. -->
@@ -44,7 +49,7 @@
   <!-- net8.0: bounded 8.x ranges; System.Text.Json starts at the first patched release. -->
   <ItemGroup Condition="'$(TargetFramework)' == 'net8.0'">
     <PackageVersion Include="Microsoft.Data.Sqlite" Version="[8.0.0,9.0.0)" />
-    <PackageVersion Include="SQLitePCLRaw.bundle_e_sqlite3" Version="[2.1.14,3.0.0)" />
+    <PackageVersion Include="SQLitePCLRaw.bundle_e_sqlite3" Version="$(LocusSqliteBundleVersion)" />
     <PackageVersion Include="System.Threading.Channels" Version="[8.0.0,9.0.0)" />
     <PackageVersion Include="System.Text.Json" Version="[8.0.6,9.0.0)" />
     <PackageVersion Include="System.Diagnostics.DiagnosticSource" Version="[8.0.0,9.0.0)" />
@@ -62,9 +67,9 @@
 
   <!-- Build and test tooling: TFM independent. -->
   <ItemGroup>
-    <PackageVersion Include="Microsoft.SourceLink.GitHub" Version="10.0.401" />
+    <PackageVersion Include="Microsoft.SourceLink.GitHub" Version="[10.0.401,)" />
     <PackageVersion Include="BenchmarkDotNet" Version="0.15.8" />
-    <PackageVersion Include="Dapper" Version="[2.1.86,3.0.0)" />
+    <PackageVersion Include="Dapper" Version="[2.1.86,)" />
     <PackageVersion Include="System.IO.Abstractions" Version="[22.2.0,23.0.0)" />
     <PackageVersion Include="coverlet.collector" Version="10.0.1" />
     <PackageVersion Include="Microsoft.NET.Test.Sdk" Version="18.10.1" />

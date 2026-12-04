@@ -24,17 +24,24 @@ matching the consuming project's target framework, and each asset declares a mat
 
 | Target | Microsoft.Extensions / System packages | Microsoft.Data.Sqlite | SQLitePCLRaw |
 |---|---|---|---|
-| `netstandard2.0` | `[10.0.0,11.0.0)` | `[10.0.0,11.0.0)` | `[2.1.14,3.0.0)` |
-| `net8.0` | `[8.0.0,9.0.0)` (`System.Text.Json` is `[8.0.6,9.0.0)`) | `[8.0.0,9.0.0)` | `[2.1.14,3.0.0)` |
-| `net9.0` | `[9.0.0,10.0.0)` | `[9.0.0,10.0.0)` | `[2.1.14,3.0.0)` |
-| `net10.0` | `[10.0.0,11.0.0)` | `[10.0.0,11.0.0)` | `[3.0.5,4.0.0)` |
+| `netstandard2.0` | `[10.0.0,11.0.0)` | `[10.0.0,11.0.0)` | `[2.1.14,)` |
+| `net8.0` | `[8.0.0,9.0.0)` (`System.Text.Json` is `[8.0.6,9.0.0)`) | `[8.0.0,9.0.0)` | `[2.1.14,)` |
+| `net9.0` | `[9.0.0,10.0.0)` | `[9.0.0,10.0.0)` | `[2.1.14,)` |
+| `net10.0` | `[10.0.0,11.0.0)` | `[10.0.0,11.0.0)` | `[3.0.0,)` |
 
 Dependency declarations use ranges rather than pinned patch versions: the lower bound drops to that
 TFM's first version (net8's `System.Text.Json` starts at `8.0.6` because of a security fix), so a
-consumer's existing higher patch in the same major version is never forced downward. The upper bound
-stops at the next major version, which keeps net8/net9 consumers from crossing into 10.x and hitting a
-SQLitePCLRaw 2.x/3.x asset mismatch. NuGet pack normalizes an unbounded `[9.0.0, )` into a fixed
-`9.0.0`, which is why these ranges carry both a lower and an upper bound.
+consumer's existing higher patch is never forced downward. `Microsoft.Extensions.*`, `System.*` and
+`Microsoft.Data.Sqlite` also carry an upper bound at the next major version, because their assemblies
+ship framework-tied behavior and a 10.x asset on net8 is not a supported combination.
+
+Third-party packages that other libraries also pull in (`SQLitePCLRaw.bundle_e_sqlite3`, `Dapper`) are
+declared as open floors such as `[2.1.14,)`. An upper bound there is what turns into `NU1605`/`NU1107`
+when an ORM or another storage library in the same application resolves a newer major, so Locus only
+states the minimum native SQLite build and ORM version it was tested against.
+
+NuGet packs an open range as a bare minimum version (`2.1.14`), which already means `>= 2.1.14`; the
+ranges above are spelled out in the build props for readability, not because the packed form differs.
 
 A `netstandard2.0` library compiles against the `netstandard2.0` asset; when a .NET 8/9/10 application
 consumes it, NuGet resolves the application's own target framework asset instead.

@@ -9,6 +9,9 @@
 
   <ItemGroup>
     <PackageReference Include="Microsoft.Data.Sqlite" />
+    <!-- Direct reference, open-ended: keeps the native SQLite binary at a patched floor without capping a
+         consumer that already resolves a newer SQLitePCLRaw through its own ORM. -->
+    <PackageReference Include="SQLitePCLRaw.bundle_e_sqlite3" />
     <PackageReference Include="Dapper" />
     <PackageReference Include="System.IO.Abstractions" />
     <PackageReference Include="System.Threading.Channels" />

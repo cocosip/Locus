@@ -52,10 +52,14 @@
 
     <!-- Third-party dependencies required by sub-projects -->
     <PackageReference Include="Microsoft.Data.Sqlite" />
+    <PackageReference Include="SQLitePCLRaw.bundle_e_sqlite3" />
     <PackageReference Include="Dapper" />
     <PackageReference Include="System.IO.Abstractions" />
     <PackageReference Include="System.Threading.Channels" />
     <PackageReference Include="System.Text.Json" />
+    <!-- Used by Locus.Storage and Locus.FileSystem; declared here because their DLLs are embedded in this
+         package and must bring their own dependency edges (needed by full-framework consumers of netstandard2.0). -->
+    <PackageReference Include="System.Diagnostics.DiagnosticSource" />
   </ItemGroup>
 
 </Project>
