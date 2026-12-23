@@ -35,15 +35,21 @@ namespace Locus.Storage.Data
             try
             {
                 var fileInfo = fileSystem.FileInfo.New(path);
-                if (!fileInfo.IsReadOnly)
+
+                // SQLite -wal/-shm sidecars can disappear at any time. Use the same FileInfo's
+                // cached stat for both checks so a vanished file cannot be read as FileAttributes(-1).
+                if (!fileInfo.Exists || !fileInfo.IsReadOnly)
                     return;
 
                 fileInfo.IsReadOnly = false;
                 logger.LogWarning("Cleared read-only attribute from SQLite file: {Path}", path);
             }
-            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is NotSupportedException)
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is NotSupportedException || ex is ArgumentException)
             {
-                logger.LogWarning(ex, "Failed to clear read-only attribute from SQLite file: {Path}", path);
+                // A sidecar disappearing before the attribute write is expected; only warn if
+                // the path still exists and the failure may affect a real database file.
+                if (fileSystem.File.Exists(path))
+                    logger.LogWarning(ex, "Failed to clear read-only attribute from SQLite file: {Path}", path);
             }
         }
 
