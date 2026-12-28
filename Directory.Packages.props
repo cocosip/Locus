@@ -11,6 +11,8 @@
   <PropertyGroup>
     <LocusMicrosoftVersionRange>[10.0.0,11.0.0)</LocusMicrosoftVersionRange>
     <LocusSqliteVersionRange>[10.0.0,11.0.0)</LocusSqliteVersionRange>
+    <!-- 10.0.0..10.0.15 are affected by GHSA-jhxf-6qff-p2jg and GHSA-mr7c-36pq-2g89; 10.0.16 is the first patched 10.x release. -->
+    <LocusSystemTextJsonVersionRange>[10.0.16,11.0.0)</LocusSystemTextJsonVersionRange>
     <!-- Third-party native/ORM packages use open lower-bound ranges: an upper bound turns into a hard conflict
          when another package (an ORM, a test host) already resolves a newer major. -->
     <LocusSqliteBundleVersion>[2.1.14,)</LocusSqliteBundleVersion>
@@ -20,6 +22,7 @@
   <PropertyGroup Condition="'$(TargetFramework)' == 'net9.0'">
     <LocusMicrosoftVersionRange>[9.0.0,10.0.0)</LocusMicrosoftVersionRange>
     <LocusSqliteVersionRange>[9.0.0,10.0.0)</LocusSqliteVersionRange>
+    <LocusSystemTextJsonVersionRange>[9.0.0,10.0.0)</LocusSystemTextJsonVersionRange>
   </PropertyGroup>
 
   <!-- net10.0 keeps the newer SQLitePCLRaw major. -->
@@ -32,7 +35,7 @@
     <PackageVersion Include="Microsoft.Data.Sqlite" Version="$(LocusSqliteVersionRange)" />
     <PackageVersion Include="SQLitePCLRaw.bundle_e_sqlite3" Version="$(LocusSqliteBundleVersion)" />
     <PackageVersion Include="System.Threading.Channels" Version="$(LocusMicrosoftVersionRange)" />
-    <PackageVersion Include="System.Text.Json" Version="$(LocusMicrosoftVersionRange)" />
+    <PackageVersion Include="System.Text.Json" Version="$(LocusSystemTextJsonVersionRange)" />
     <PackageVersion Include="System.Diagnostics.DiagnosticSource" Version="$(LocusMicrosoftVersionRange)" />
     <PackageVersion Include="Microsoft.Extensions.Hosting" Version="$(LocusMicrosoftVersionRange)" />
     <PackageVersion Include="Microsoft.Extensions.Hosting.Abstractions" Version="$(LocusMicrosoftVersionRange)" />

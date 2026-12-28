@@ -30,7 +30,8 @@ matching the consuming project's target framework, and each asset declares a mat
 | `net10.0` | `[10.0.0,11.0.0)` | `[10.0.0,11.0.0)` | `[3.0.0,)` |
 
 Dependency declarations use ranges rather than pinned patch versions: the lower bound drops to that
-TFM's first version (net8's `System.Text.Json` starts at `8.0.6` because of a security fix), so a
+TFM's first version, except where security fixes raise it (net8's `System.Text.Json` starts at
+`8.0.6`, the 10.x line at `10.0.16`), so a
 consumer's existing higher patch is never forced downward. `Microsoft.Extensions.*`, `System.*` and
 `Microsoft.Data.Sqlite` also carry an upper bound at the next major version, because their assemblies
 ship framework-tied behavior and a 10.x asset on net8 is not a supported combination.
