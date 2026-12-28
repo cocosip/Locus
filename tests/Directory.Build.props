@@ -1,0 +1,7 @@
+<Project>
+  <PropertyGroup>
+    <!-- Tests intentionally pass default/CancellationToken.None; migrating every call site to
+         TestContext.Current.CancellationToken is a separate change. -->
+    <NoWarn>$(NoWarn);xUnit1051</NoWarn>
+  </PropertyGroup>
+</Project>

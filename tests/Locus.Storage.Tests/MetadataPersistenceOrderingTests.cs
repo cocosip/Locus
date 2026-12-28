@@ -41,7 +41,7 @@ public sealed class MetadataPersistenceOrderingTests : IDisposable
         using var resume = new ManualResetEventSlim();
         var logger = new Moq.Mock<Microsoft.Extensions.Logging.ILogger<MetadataRepository>>();
         logger.Setup(l => l.Log(Moq.It.IsAny<Microsoft.Extensions.Logging.LogLevel>(), Moq.It.IsAny<Microsoft.Extensions.Logging.EventId>(),
-                Moq.It.Is<Moq.It.IsAnyType>((state, type) => state.ToString()!.StartsWith("Requeued failed SQLite batch")),
+                Moq.It.Is<Moq.It.IsAnyType>((state, type) => state != null && (state.ToString() ?? string.Empty).StartsWith("Requeued failed SQLite batch")),
                 Moq.It.IsAny<Exception?>(), Moq.It.IsAny<Func<Moq.It.IsAnyType, Exception?, string>>()))
             .Callback(() =>
             {
@@ -307,7 +307,7 @@ public sealed class MetadataPersistenceOrderingTests : IDisposable
         var logger = new Moq.Mock<Microsoft.Extensions.Logging.ILogger<MetadataRepository>>();
         var failures = 0;
         logger.Setup(l => l.Log(Moq.It.IsAny<Microsoft.Extensions.Logging.LogLevel>(), Moq.It.IsAny<Microsoft.Extensions.Logging.EventId>(),
-                Moq.It.Is<Moq.It.IsAnyType>((state, type) => state.ToString()!.StartsWith("Flushed 1 persistence operations")),
+                Moq.It.Is<Moq.It.IsAnyType>((state, type) => state != null && (state.ToString() ?? string.Empty).StartsWith("Flushed 1 persistence operations")),
                 Moq.It.IsAny<Exception?>(), Moq.It.IsAny<Func<Moq.It.IsAnyType, Exception?, string>>()))
             .Callback(() => { if (Interlocked.Increment(ref failures) == 1) throw new InvalidOperationException("Injected diagnostic failure"); });
         using var repository = new MetadataRepository(new System.IO.Abstractions.FileSystem(), logger.Object,
@@ -485,8 +485,8 @@ public sealed class MetadataPersistenceOrderingTests : IDisposable
                 Moq.It.IsAny<Moq.It.IsAnyType>(), Moq.It.IsAny<Exception?>(), Moq.It.IsAny<Func<Moq.It.IsAnyType, Exception?, string>>()))
             .Callback(new Moq.InvocationAction(invocation =>
             {
-                var level = (Microsoft.Extensions.Logging.LogLevel)invocation.Arguments[0];
-                var message = invocation.Arguments[2].ToString()!;
+                var level = (Microsoft.Extensions.Logging.LogLevel)invocation.Arguments[0]!;
+                var message = invocation.Arguments[2]!.ToString()!;
                 if (armed && !statisticsFailure && message.StartsWith("Flushed 1 persistence operations"))
                 {
                     armed = false;

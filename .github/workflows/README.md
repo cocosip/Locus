@@ -39,16 +39,16 @@ build and verification steps differ:
    and point at HEAD, otherwise the run fails before compiling
 5. Build `Locus.slnx` (Release; the **only compile of the run**)
 6. Run the full test suite on `net8.0` / `net9.0` / `net10.0` (`--no-build`, reusing the previous
-   step's output) and collect coverage
-7. Upload test results (TRX) and the coverage report
-8. On `master` / tags: pack the `Locus` package (reusing the build output); one `pack` produces both
+   step's output). Tests run through Microsoft.Testing.Platform (see `global.json`); the CI run
+   does not collect coverage or upload TRX reports
+7. On `master` / tags: pack the `Locus` package (reusing the build output); one `pack` produces both
    `.nupkg` and `.snupkg` (`common.props` already enables `IncludeSymbols` and
    `SymbolPackageFormat=snupkg`)
-9. On `master` / tags: verify package contents — dependency groups for all four TFMs, `Locus.dll`, the
+8. On `master` / tags: verify package contents — dependency groups for all four TFMs, `Locus.dll`, the
    symbol package, and no test or coverage leftovers inside the package
-10. On tags: generate `RELEASE_NOTES.md` (non-merge commits from the previous version tag to the
+9. On tags: generate `RELEASE_NOTES.md` (non-merge commits from the previous version tag to the
     current one, a compare link, and the install command)
-11. On `master` / tags: upload the `nuget-packages` artifact (packages + release notes)
+10. On `master` / tags: upload the `nuget-packages` artifact (packages + release notes)
 
 ### 2. publish
 

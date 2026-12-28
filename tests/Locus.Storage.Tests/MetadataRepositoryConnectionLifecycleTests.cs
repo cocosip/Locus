@@ -225,7 +225,7 @@ public sealed class MetadataRepositoryConnectionLifecycleTests : IDisposable
         logger.Setup(l => l.IsEnabled(It.IsAny<LogLevel>())).Returns(true);
         var failures = 0;
         logger.Setup(l => l.Log(It.IsAny<LogLevel>(), It.IsAny<EventId>(),
-                It.Is<It.IsAnyType>((state, type) => state.ToString()!.StartsWith("Loaded ")),
+                It.Is<It.IsAnyType>((state, type) => state != null && (state.ToString() ?? string.Empty).StartsWith("Loaded ")),
                 It.IsAny<Exception?>(), It.IsAny<Func<It.IsAnyType, Exception?, string>>()))
             .Callback(() =>
             {

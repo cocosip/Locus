@@ -55,7 +55,7 @@ namespace Locus.IntegrationTests
 
         // IAsyncLifetime: start all IHostedServices so that StorageVolumeInitializationService
         // mounts volumes before any test runs.
-        public async Task InitializeAsync()
+        public async ValueTask InitializeAsync()
         {
             var hostedServices = _serviceProvider.GetServices<IHostedService>();
             foreach (var service in hostedServices)
@@ -63,7 +63,7 @@ namespace Locus.IntegrationTests
         }
 
         // IAsyncLifetime: stop hosted services gracefully.
-        public async Task DisposeAsync()
+        public async ValueTask DisposeAsync()
         {
             var hostedServices = _serviceProvider.GetServices<IHostedService>();
             foreach (var service in hostedServices)

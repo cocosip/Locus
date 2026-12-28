@@ -94,33 +94,15 @@ jobs:
     - name: Build solution
       run: dotnet build Locus.slnx --configuration ${{ env.CONFIGURATION }} --no-restore --verbosity minimal
 
-    - name: Run tests with coverage
+    # xunit.v3 4.x 运行在 Microsoft.Testing.Platform 上（global.json 已切换到 MTP 模式），
+    # VSTest 专用的 --collect/--logger 参数不再适用；需要覆盖率时改用
+    # Microsoft.Testing.Extensions.CodeCoverage + --coverage --coverage-output-format cobertura。
+    - name: Run tests
       run: |
         dotnet test Locus.slnx \
           --configuration ${{ env.CONFIGURATION }} \
           --no-build \
-          --verbosity minimal \
-          -m:1 \
-          --collect:"XPlat Code Coverage" \
-          --results-directory ./coverage \
-          --logger "trx;LogFileName=test-results.trx" \
-          -- DataCollectionRunSettings.DataCollectors.DataCollector.Configuration.Format=cobertura
-
-    - name: Upload test results
-      if: always()
-      uses: actions/upload-artifact@v4
-      with:
-        name: test-results
-        path: '**/test-results.trx'
-        retention-days: 7
-
-    - name: Upload coverage report
-      if: always()
-      uses: actions/upload-artifact@v4
-      with:
-        name: coverage-report
-        path: ./coverage/**/coverage.cobertura.xml
-        retention-days: 7
+          --verbosity minimal
 
     # 这里故意不加 --no-build：本包通过自定义 target 把 4 个子程序集嵌入包内，
     # 项目引用场景下 SDK 会因 NETSDK1085 拒绝 NoBuild=true；而

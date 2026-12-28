@@ -219,7 +219,7 @@ namespace Locus.Storage.Tests
 
         // IAsyncLifetime — mount volumes once without blocking the constructor.
         // Pass zero delays so mock volumes are mounted instantly (no Thread.Sleep).
-        public async Task InitializeAsync()
+        public async ValueTask InitializeAsync()
         {
             await _storagePool.AddVolumeAsync(_volume1.Object, initialDelayMs: 0, healthCheckDelayMs: 0);
             await _storagePool.AddVolumeAsync(_volume2.Object, initialDelayMs: 0, healthCheckDelayMs: 0);
@@ -240,7 +240,7 @@ namespace Locus.Storage.Tests
             Assert.Contains("legacy non-journal mode", ex.Message);
         }
 
-        public async Task DisposeAsync()
+        public async ValueTask DisposeAsync()
         {
             // Dispose repositories to release SQLite connections
             _metadataRepository?.Dispose();
