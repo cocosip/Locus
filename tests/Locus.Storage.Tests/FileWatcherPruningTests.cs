@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Concurrent;
+using System.IO;
 using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
@@ -33,14 +34,15 @@ namespace Locus.Storage.Tests
         public async Task ScanNowAsync_PrunesStaleEntriesAcrossBudgetedSweeps()
         {
             var fileSystem = new MockFileSystem();
-            var watchPath = @"C:\watch-prune-stale";
+            var watchPath = Path.Combine(Path.GetTempPath(), "watch-prune-stale");
+            var staleRoot = Path.Combine(Path.GetTempPath(), "stale-prune");
             fileSystem.Directory.CreateDirectory(watchPath);
             var (fileWatcher, configuration) = CreateWatcher(fileSystem, watchPath, "watcher-prune-stale");
             var importedFiles = (ConcurrentDictionary<string, string>)ImportedFilesField.GetValue(fileWatcher)!;
             for (var i = 0; i < MaxImportedFilesCacheSize; i++)
             {
                 var stalePath = fileSystem.Path.Combine(
-                    @"C:\stale-prune",
+                    staleRoot,
                     $"stale-{i:D6}.dcm");
                 importedFiles.TryAdd(stalePath, $"stale-key-{i:D6}");
             }
@@ -57,8 +59,8 @@ namespace Locus.Storage.Tests
         public async Task ScanNowAsync_PruneCursorResumesAcrossSweepsAndRestartsAtEnd()
         {
             var fileSystem = new MockFileSystem();
-            var watchPath = @"C:\watch-prune-cursor";
-            var livePath = @"C:\live-prune";
+            var watchPath = Path.Combine(Path.GetTempPath(), "watch-prune-cursor");
+            var livePath = Path.Combine(Path.GetTempPath(), "live-prune");
             fileSystem.Directory.CreateDirectory(watchPath);
             fileSystem.Directory.CreateDirectory(livePath);
             var (fileWatcher, configuration) = CreateWatcher(fileSystem, watchPath, "watcher-prune-cursor");
@@ -99,7 +101,7 @@ namespace Locus.Storage.Tests
                 storagePool.Object,
                 tenantManager.Object,
                 NullLogger<FileWatcher>.Instance,
-                @"C:\watch-prune-config");
+                Path.Combine(Path.GetTempPath(), "watch-prune-config"));
             var configuration = new FileWatcherConfiguration
             {
                 WatcherId = watcherId,

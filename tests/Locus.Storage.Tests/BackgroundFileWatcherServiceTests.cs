@@ -326,6 +326,7 @@ namespace Locus.Storage.Tests
             var optionsManager = new Mock<IFileWatcherOptionsManager>();
             var slowStarted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             var releaseSlow = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var fastScannedWhileSlowRunning = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             var fastScanCount = 0;
 
             optionsManager
@@ -343,9 +344,12 @@ namespace Locus.Storage.Tests
                         slowStarted.TrySetResult(true);
                         await releaseSlow.Task;
                     }
-                    else
+                    else if (slowStarted.Task.IsCompleted && !releaseSlow.Task.IsCompleted)
                     {
-                        Interlocked.Increment(ref fastScanCount);
+                        if (Interlocked.Increment(ref fastScanCount) >= 10)
+                        {
+                            fastScannedWhileSlowRunning.TrySetResult(true);
+                        }
                     }
 
                     return new FileWatcherScanResult();
@@ -359,11 +363,8 @@ namespace Locus.Storage.Tests
             await service.StartAsync(CancellationToken.None);
             try
             {
-                await slowStarted.Task.WaitAsync(TimeSpan.FromSeconds(1));
-                await WaitUntilAsync(
-                    () => Volatile.Read(ref fastScanCount) >= 10,
-                    TimeSpan.FromSeconds(1),
-                    "Fast watcher was blocked by a concurrently running slow watcher.");
+                await slowStarted.Task.WaitAsync(TimeSpan.FromSeconds(15));
+                await fastScannedWhileSlowRunning.Task.WaitAsync(TimeSpan.FromSeconds(15));
             }
             finally
             {

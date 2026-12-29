@@ -1,8 +1,8 @@
 name: CI/CD Pipeline
 
 # 与 obconnector-dotnet 共享同一套 CI/CD 约定：
-#   push 默认分支(master) / PR -> master : 编译 + 测试
-#   push 版本 tag（v2.1.0 或 2.1.0）    : 编译 + 测试 + 打包 + 发布 NuGet
+#   push 默认分支(master) / PR -> master : Ubuntu + Windows 编译 + 测试
+#   push 版本 tag（v2.1.0 或 2.1.0）    : 编译 + 测试 + Ubuntu 打包 + 发布 NuGet
 # 其他分支（含 dev）不触发任何任务。
 #
 # 版本号唯一来源是 common.props 的 <Version>；tag 必须与之一致，
@@ -32,9 +32,9 @@ env:
   NUGET_PACKAGES: ${{ github.workspace }}/.nuget/packages
 
 jobs:
-  # 只编译一次：restore -> build -> test(--no-build) -> pack 复用同一份 Release 输出。
+  # Ubuntu 只编译一次：restore -> build -> test(--no-build) -> pack 复用同一份 Release 输出。
   build-and-test:
-    name: Build and Test
+    name: Build and Test (Ubuntu)
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.version.outputs.version }}
@@ -45,17 +45,17 @@ jobs:
 
     steps:
     - name: Checkout code
-      uses: actions/checkout@v4
+      uses: actions/checkout@v5
       with:
         fetch-depth: 0
 
     - name: Setup .NET
-      uses: actions/setup-dotnet@v4
+      uses: actions/setup-dotnet@v5
       with:
         dotnet-version: ${{ env.DOTNET_VERSIONS }}
 
     - name: Cache NuGet packages
-      uses: actions/cache@v4
+      uses: actions/cache@v5
       with:
         path: ${{ env.NUGET_PACKAGES }}
         key: ${{ runner.os }}-nuget-${{ hashFiles('**/*.csproj', '**/Directory.Packages.props') }}
@@ -70,7 +70,7 @@ jobs:
           echo "common.props does not define <Version>."
           exit 1
         fi
-        if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+        if [[ "$GITHUB_EVENT_NAME" == "push" && "$GITHUB_REF" == refs/tags/* ]]; then
           TAG_VERSION="${GITHUB_REF_NAME#v}"
           if [ "$TAG_VERSION" != "$VERSION" ]; then
             echo "Tag '$GITHUB_REF_NAME' must match common.props Version '$VERSION'."
@@ -94,15 +94,11 @@ jobs:
     - name: Build solution
       run: dotnet build Locus.slnx --configuration ${{ env.CONFIGURATION }} --no-restore --verbosity minimal
 
-    # xunit.v3 4.x 运行在 Microsoft.Testing.Platform 上（global.json 已切换到 MTP 模式），
-    # VSTest 专用的 --collect/--logger 参数不再适用；需要覆盖率时改用
-    # Microsoft.Testing.Extensions.CodeCoverage + --coverage --coverage-output-format cobertura。
+    # xunit.v3 4.x 运行在 Microsoft.Testing.Platform 上（global.json 已切换到 MTP 模式）。
+    # 失败时把 MTP 的 "failed <name>" 行转成 GitHub 注解，并保留原始非零退出码。
     - name: Run tests
-      run: |
-        dotnet test Locus.slnx \
-          --configuration ${{ env.CONFIGURATION }} \
-          --no-build \
-          --verbosity minimal
+      shell: bash
+      run: bash .github/scripts/run-tests.sh
 
     # 这里故意不加 --no-build：本包通过自定义 target 把 4 个子程序集嵌入包内，
     # 项目引用场景下 SDK 会因 NETSDK1085 拒绝 NoBuild=true；而
@@ -136,7 +132,7 @@ jobs:
         ls -la ./packages/
 
     - name: Generate release notes
-      if: startsWith(github.ref, 'refs/tags/')
+      if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
       shell: bash
       run: |
         URL="https://github.com/${GITHUB_REPOSITORY}"
@@ -169,31 +165,69 @@ jobs:
 
     - name: Upload verified packages and release notes
       if: env.PACKAGE_BUILD == 'true'
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v6
       with:
         name: nuget-packages
         path: ./packages/
         if-no-files-found: error
         retention-days: 30
 
+  # 独立的 Windows 验证：只 restore / build / test，不参与打包与发布产物。
+  build-and-test-windows:
+    name: Build and Test (Windows)
+    runs-on: windows-latest
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v5
+      with:
+        fetch-depth: 0
+
+    - name: Setup .NET
+      uses: actions/setup-dotnet@v5
+      with:
+        dotnet-version: ${{ env.DOTNET_VERSIONS }}
+
+    - name: Cache NuGet packages
+      uses: actions/cache@v5
+      with:
+        path: ${{ env.NUGET_PACKAGES }}
+        key: ${{ runner.os }}-nuget-${{ hashFiles('**/*.csproj', '**/Directory.Packages.props') }}
+        restore-keys: |
+          ${{ runner.os }}-nuget-
+
+    - name: Restore dependencies
+      shell: bash
+      run: dotnet restore Locus.slnx --verbosity minimal
+
+    - name: Build solution
+      shell: bash
+      run: dotnet build Locus.slnx --configuration ${{ env.CONFIGURATION }} --no-restore --verbosity minimal
+
+    - name: Run tests
+      shell: bash
+      run: bash .github/scripts/run-tests.sh
+
   # 发布只消费构建产物：不 checkout 源码、不 restore、不编译。
   publish:
     name: Publish NuGet
     runs-on: ubuntu-latest
-    needs: build-and-test
-    if: needs.build-and-test.outputs.release == 'true'
+    needs:
+      - build-and-test
+      - build-and-test-windows
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/') && needs.build-and-test.result == 'success' && needs.build-and-test-windows.result == 'success' && needs.build-and-test.outputs.release == 'true'
     permissions:
       contents: write
       id-token: write # required by NuGet trusted publishing (GitHub OIDC token)
 
     steps:
     - name: Setup .NET
-      uses: actions/setup-dotnet@v4
+      uses: actions/setup-dotnet@v5
       with:
         dotnet-version: 10.0.x
 
     - name: Download verified packages and release notes
-      uses: actions/download-artifact@v4
+      uses: actions/download-artifact@v7
       with:
         name: nuget-packages
         path: ./packages

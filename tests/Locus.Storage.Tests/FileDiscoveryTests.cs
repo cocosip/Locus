@@ -12,7 +12,7 @@ namespace Locus.Storage.Tests
 {
     public class FileDiscoveryTests
     {
-        private const string WatchPath = @"C:\watch-discovery";
+        private static readonly string WatchPath = Path.Combine(Path.GetTempPath(), "watch-discovery");
 
         [Fact]
         public void GetFiles_FiltersByAllNormalizedPatternsAndRespectsSubdirectories()
