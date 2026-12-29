@@ -27,7 +27,7 @@
 
   <!-- net10.0 keeps the newer SQLitePCLRaw major. -->
   <PropertyGroup Condition="'$(TargetFramework)' == 'net10.0'">
-    <LocusSqliteBundleVersion>[3.0.0,)</LocusSqliteBundleVersion>
+    <LocusSqliteBundleVersion>[3.0.5,)</LocusSqliteBundleVersion>
   </PropertyGroup>
 
   <!-- Shared line for netstandard2.0, net9.0 and net10.0. -->
@@ -72,12 +72,12 @@
   <ItemGroup>
     <PackageVersion Include="Microsoft.SourceLink.GitHub" Version="[10.0.401,)" />
     <PackageVersion Include="BenchmarkDotNet" Version="0.15.8" />
-    <PackageVersion Include="Dapper" Version="[2.1.86,)" />
-    <PackageVersion Include="System.IO.Abstractions" Version="[22.2.0,23.0.0)" />
+    <PackageVersion Include="Dapper" Version="[2.1.100,)" />
+    <PackageVersion Include="System.IO.Abstractions" Version="[22.3.0,23.0.0)" />
     <PackageVersion Include="Microsoft.NET.Test.Sdk" Version="18.13.0" />
     <PackageVersion Include="xunit.v3" Version="4.0.4" />
     <PackageVersion Include="xunit.runner.visualstudio" Version="4.0.2" />
     <PackageVersion Include="Moq" Version="4.21.0" />
-    <PackageVersion Include="System.IO.Abstractions.TestingHelpers" Version="22.2.0" />
+    <PackageVersion Include="System.IO.Abstractions.TestingHelpers" Version="22.3.0" />
   </ItemGroup>
 </Project>

@@ -27,7 +27,7 @@ matching the consuming project's target framework, and each asset declares a mat
 | `netstandard2.0` | `[10.0.0,11.0.0)` | `[10.0.0,11.0.0)` | `[2.1.14,)` |
 | `net8.0` | `[8.0.0,9.0.0)` (`System.Text.Json` is `[8.0.6,9.0.0)`) | `[8.0.0,9.0.0)` | `[2.1.14,)` |
 | `net9.0` | `[9.0.0,10.0.0)` | `[9.0.0,10.0.0)` | `[2.1.14,)` |
-| `net10.0` | `[10.0.0,11.0.0)` | `[10.0.0,11.0.0)` | `[3.0.0,)` |
+| `net10.0` | `[10.0.0,11.0.0)` | `[10.0.0,11.0.0)` | `[3.0.5,)` |
 
 Dependency declarations use ranges rather than pinned patch versions: the lower bound drops to that
 TFM's first version, except where security fixes raise it (net8's `System.Text.Json` starts at
