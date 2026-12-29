@@ -45,6 +45,7 @@ namespace Locus.Storage
         private readonly IQuotaProjectionMaintenanceStore? _quotaMaintenanceStore;
         private readonly LocusStartupCoordinator _startupCoordinator;
         private readonly ConcurrentDictionary<string, SemaphoreSlim> _tenantProjectionLocks;
+        private readonly ConcurrentDictionary<string, SemaphoreSlim> _tenantMaintenanceLocks;
         private readonly ConcurrentDictionary<string, CachedProjectionCursor> _cursorCache;
         private readonly ConcurrentDictionary<string, ProjectionRecordFailureState> _recordFailureStates;
         private readonly AsyncLocal<IQueueProjectionBatch?> _currentProjectionBatch;
@@ -82,6 +83,7 @@ namespace Locus.Storage
             _quotaMaintenanceStore = quotaMaintenanceStore;
             _startupCoordinator = startupCoordinator ?? LocusStartupCoordinator.Ready;
             _tenantProjectionLocks = new ConcurrentDictionary<string, SemaphoreSlim>(StringComparer.Ordinal);
+            _tenantMaintenanceLocks = new ConcurrentDictionary<string, SemaphoreSlim>(StringComparer.Ordinal);
             _cursorCache = new ConcurrentDictionary<string, CachedProjectionCursor>(StringComparer.Ordinal);
             _recordFailureStates = new ConcurrentDictionary<string, ProjectionRecordFailureState>(StringComparer.Ordinal);
             _currentProjectionBatch = new AsyncLocal<IQueueProjectionBatch?>();
@@ -92,10 +94,11 @@ namespace Locus.Storage
         protected override async Task ExecuteAsync(CancellationToken stoppingToken)
         {
             _logger.LogInformation(
-                "QueueEventProjectionService started (QueueDirectory={QueueDirectory}, MaxRecordsPerTenantPerCycle={MaxRecordsPerTenantPerCycle}, MaxTenantsPerCycle={MaxTenantsPerCycle})",
+                "QueueEventProjectionService started (QueueDirectory={QueueDirectory}, MaxRecordsPerTenantPerCycle={MaxRecordsPerTenantPerCycle}, MaxTenantsPerCycle={MaxTenantsPerCycle}, MaxConcurrentTenantProjections={MaxConcurrentTenantProjections})",
                 _options.QueueDirectory,
                 _options.MaxRecordsPerTenantPerCycle,
-                _options.MaxTenantsPerCycle);
+                _options.MaxTenantsPerCycle,
+                _options.MaxConcurrentTenantProjections);
 
             try
             {
@@ -117,30 +120,103 @@ namespace Locus.Storage
                 {
                     var tenantIds = RotateTenantIds(
                         await _journal.GetTenantIdsAsync(stoppingToken).ConfigureAwait(false));
-                    var tenantsProcessed = 0;
-                    string? lastTenantProcessed = null;
-                    foreach (var tenantId in tenantIds)
+                    var maxConcurrency = _options.MaxConcurrentTenantProjections > 0
+                        ? _options.MaxConcurrentTenantProjections
+                        : 1;
+
+                    if (maxConcurrency <= 1)
                     {
-                        stoppingToken.ThrowIfCancellationRequested();
+                        var tenantsProcessed = 0;
+                        string? lastTenantProcessed = null;
+                        foreach (var tenantId in tenantIds)
+                        {
+                            stoppingToken.ThrowIfCancellationRequested();
 
-                        if (tenantsProcessed >= _options.MaxTenantsPerCycle)
-                            break;
+                            if (tenantsProcessed >= _options.MaxTenantsPerCycle)
+                                break;
 
-                        if (cycleStopwatch.Elapsed >= _options.MaxProjectionTimePerCycle)
-                            break;
+                            if (cycleStopwatch.Elapsed >= _options.MaxProjectionTimePerCycle)
+                                break;
 
-                        // A failure in one tenant must never abort the cycle for the remaining
-                        // tenants, and the rotation cursor below must still move forward.
-                        var outcome = await ProjectTenantAsync(tenantId, stoppingToken).ConfigureAwait(false);
-                        processedAny |= outcome.Advanced;
-                        backlogRemaining |= outcome.HasBacklog;
-                        tenantFailed |= outcome.Failed;
-                        tenantsProcessed++;
-                        lastTenantProcessed = tenantId;
+                            // A failure in one tenant must never abort the cycle for the remaining
+                            // tenants, and the rotation cursor below must still move forward.
+                            var outcome = await ProjectTenantIsolatedAsync(tenantId, stoppingToken).ConfigureAwait(false);
+                            processedAny |= outcome.Advanced;
+                            backlogRemaining |= outcome.HasBacklog;
+                            tenantFailed |= outcome.Failed;
+                            tenantsProcessed++;
+                            lastTenantProcessed = tenantId;
+                        }
+
+                        if (lastTenantProcessed != null)
+                            _nextTenantProjectionCursor = GetNextTenantProjectionCursor(tenantIds, lastTenantProcessed);
                     }
+                    else
+                    {
+                        var initialCapacity = Math.Max(
+                            1,
+                            Math.Min(maxConcurrency, Math.Min(tenantIds.Count, _options.MaxTenantsPerCycle)));
+                        var inFlight = new List<Task<TenantProjectionOutcome>>(initialCapacity);
+                        var tenantsScheduled = 0;
+                        string? lastTenantScheduled = null;
+                        try
+                        {
+                            foreach (var tenantId in tenantIds)
+                            {
+                                stoppingToken.ThrowIfCancellationRequested();
 
-                    if (lastTenantProcessed != null)
-                        _nextTenantProjectionCursor = GetNextTenantProjectionCursor(tenantIds, lastTenantProcessed);
+                                if (tenantsScheduled >= _options.MaxTenantsPerCycle)
+                                    break;
+
+                                if (cycleStopwatch.Elapsed >= _options.MaxProjectionTimePerCycle)
+                                    break;
+
+                                while (inFlight.Count >= maxConcurrency)
+                                {
+                                    var completed = await Task.WhenAny(inFlight).ConfigureAwait(false);
+                                    inFlight.Remove(completed);
+                                    var completedOutcome = await completed.ConfigureAwait(false);
+                                    processedAny |= completedOutcome.Advanced;
+                                    backlogRemaining |= completedOutcome.HasBacklog;
+                                    tenantFailed |= completedOutcome.Failed;
+                                }
+
+                                if (cycleStopwatch.Elapsed >= _options.MaxProjectionTimePerCycle)
+                                    break;
+
+                                stoppingToken.ThrowIfCancellationRequested();
+
+                                // Start each tenant independently so a synchronous call in one tenant
+                                // cannot block the scheduler from advancing another tenant. Task.Run
+                                // also gives each tenant its own execution context for the AsyncLocal
+                                // projection batch and quota ledger.
+                                var scheduledTenantId = tenantId;
+                                inFlight.Add(Task.Run(
+                                    () => ProjectTenantIsolatedAsync(scheduledTenantId, stoppingToken),
+                                    CancellationToken.None));
+                                tenantsScheduled++;
+                                lastTenantScheduled = scheduledTenantId;
+                            }
+
+                            while (inFlight.Count > 0)
+                            {
+                                var completed = await Task.WhenAny(inFlight).ConfigureAwait(false);
+                                inFlight.Remove(completed);
+                                var completedOutcome = await completed.ConfigureAwait(false);
+                                processedAny |= completedOutcome.Advanced;
+                                backlogRemaining |= completedOutcome.HasBacklog;
+                                tenantFailed |= completedOutcome.Failed;
+                            }
+                        }
+                        finally
+                        {
+                            if (inFlight.Count > 0)
+                                await ObserveTenantProjectionsAsync(inFlight).ConfigureAwait(false);
+                        }
+
+                        if (lastTenantScheduled != null)
+                            _nextTenantProjectionCursor = GetNextTenantProjectionCursor(tenantIds, lastTenantScheduled);
+                    }
                 }
                 catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
                 {
@@ -166,6 +242,43 @@ namespace Locus.Storage
             }
 
             _logger.LogInformation("QueueEventProjectionService stopped");
+        }
+
+        private async Task<TenantProjectionOutcome> ProjectTenantIsolatedAsync(string tenantId, CancellationToken ct)
+        {
+            try
+            {
+                return await ProjectTenantAsync(tenantId, ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                // ProjectTenantAsync only catches failures from the projection batch itself;
+                // snapshot/compaction maintenance runs afterwards and can still fail. Isolate those
+                // failures per tenant so the rest of the cycle continues.
+                _logger.LogError(
+                    ex,
+                    "Queue projection failed for tenant {TenantId} during projection maintenance; retrying the tenant on a later cycle",
+                    tenantId);
+                return new TenantProjectionOutcome(advanced: false, hasBacklog: true, failed: true);
+            }
+        }
+
+        private static async Task ObserveTenantProjectionsAsync(
+            IReadOnlyList<Task<TenantProjectionOutcome>> inFlight)
+        {
+            try
+            {
+                await Task.WhenAll(inFlight).ConfigureAwait(false);
+            }
+            catch
+            {
+                // Failures and cancellation are already handled by the cycle scheduler; this wait
+                // only guarantees started projections unwind before shutdown resumes.
+            }
         }
 
         private IReadOnlyList<string> RotateTenantIds(IReadOnlyList<string> tenantIds)
@@ -292,20 +405,32 @@ namespace Locus.Storage
         {
             ValidateTenantId(tenantId);
 
-            ProjectionSnapshotCapture snapshotCapture;
-            var projectionLock = GetTenantProjectionLock(tenantId);
-            await projectionLock.WaitAsync(ct).ConfigureAwait(false);
+            var maintenanceLock = GetTenantMaintenanceLock(tenantId);
+            await maintenanceLock.WaitAsync(ct).ConfigureAwait(false);
             try
             {
-                var cursorOffset = await GetEffectiveCursorOffsetAsync(tenantId, ct).ConfigureAwait(false);
-                snapshotCapture = await CaptureProjectionSnapshotAsync(tenantId, cursorOffset, ct).ConfigureAwait(false);
+                ProjectionSnapshotCapture snapshotCapture;
+                var projectionLock = GetTenantProjectionLock(tenantId);
+                await projectionLock.WaitAsync(ct).ConfigureAwait(false);
+                try
+                {
+                    var cursorOffset = await GetEffectiveCursorOffsetAsync(tenantId, ct).ConfigureAwait(false);
+                    snapshotCapture = await CaptureProjectionSnapshotAsync(tenantId, cursorOffset, ct).ConfigureAwait(false);
+                }
+                finally
+                {
+                    projectionLock.Release();
+                }
+
+                // Release the projector lock before the long snapshot write so projection can keep
+                // advancing, while the maintenance gate serializes the publish with rebuilds and compaction.
+                await PersistSnapshotAsync(snapshotCapture, ct).ConfigureAwait(false);
             }
             finally
             {
-                projectionLock.Release();
+                maintenanceLock.Release();
             }
 
-            await PersistSnapshotAsync(snapshotCapture, ct).ConfigureAwait(false);
             return await BuildTenantStateAsync(tenantId, ct).ConfigureAwait(false);
         }
 
@@ -317,51 +442,117 @@ namespace Locus.Storage
             ProjectionMaintenanceWork? maintenanceWork = null;
             GapRecoveryRequest? gapRecovery = null;
             long cursorOffset;
-            var projectionLock = GetTenantProjectionLock(tenantId);
-            await projectionLock.WaitAsync(ct).ConfigureAwait(false);
+            var maintenanceLock = GetTenantMaintenanceLock(tenantId);
+            await maintenanceLock.WaitAsync(ct).ConfigureAwait(false);
             try
             {
-                await ClearTenantProjectionAsync(tenantId, ct).ConfigureAwait(false);
-                if (_quotaMaintenanceStore != null)
-                    await ResetQuotaProjectionAsync(tenantId, ct).ConfigureAwait(false);
-
-                var restoredCursorOffset = await TryRestoreSnapshotAsync(tenantId, ct).ConfigureAwait(false);
-                cursorOffset = await NormalizeCursorOffsetAsync(tenantId, restoredCursorOffset ?? 0, ct).ConfigureAwait(false);
-                await SaveCursorAsync(tenantId, cursorOffset, ct).ConfigureAwait(false);
-
+                var projectionLock = GetTenantProjectionLock(tenantId);
+                await projectionLock.WaitAsync(ct).ConfigureAwait(false);
                 try
                 {
-                    try
+                    var baseOffset = await _journal.GetBaseOffsetAsync(tenantId, ct).ConfigureAwait(false);
+                    var tailOffset = await _journal.GetTailOffsetAsync(tenantId, ct).ConfigureAwait(false);
+                    var snapshotPath = GetSnapshotPath(tenantId);
+                    ProjectionSnapshot? snapshot = null;
+                    if (_fileSystem.File.Exists(snapshotPath))
                     {
-                        ProjectionCycleResult cycleResult;
-                        while ((cycleResult = await ProjectTenantCoreAsync(tenantId, ct).ConfigureAwait(false)).AdvancedCursorOffset.HasValue)
+                        try
                         {
-                            cursorOffset = cycleResult.AdvancedCursorOffset.Value;
-                            maintenanceWork = cycleResult.MaintenanceWork;
-                            gapRecovery ??= cycleResult.GapRecovery;
+                            using (var stream = _fileSystem.File.Open(
+                                snapshotPath,
+                                FileMode.Open,
+                                FileAccess.Read,
+                                FileShare.ReadWrite | FileShare.Delete))
+                            {
+                                snapshot = await JsonSerializer
+                                    .DeserializeAsync<ProjectionSnapshot>(stream, JsonOptions, ct)
+                                    .ConfigureAwait(false);
+                            }
+                        }
+                        catch (Exception ex) when (ex is IOException || ex is JsonException || ex is UnauthorizedAccessException)
+                        {
+                            throw new InvalidDataException(
+                                $"Projection snapshot for tenant '{tenantId}' could not be loaded.",
+                                ex);
+                        }
+
+                        if (snapshot == null
+                            || snapshot.Files == null
+                            || !string.Equals(snapshot.TenantId, tenantId, StringComparison.Ordinal))
+                        {
+                            throw new InvalidDataException($"Projection snapshot for tenant '{tenantId}' is invalid.");
+                        }
+
+                        if (snapshot.CursorOffset < baseOffset || snapshot.CursorOffset > tailOffset)
+                        {
+                            throw new InvalidDataException(
+                                $"Projection snapshot cursor {snapshot.CursorOffset} for tenant '{tenantId}' is outside the journal range [{baseOffset}, {tailOffset}].");
+                        }
+
+                        var fileKeys = new HashSet<string>(StringComparer.Ordinal);
+                        foreach (var file in snapshot.Files)
+                        {
+                            if (file == null
+                                || string.IsNullOrWhiteSpace(file.FileKey)
+                                || !string.Equals(file.TenantId, tenantId, StringComparison.Ordinal)
+                                || !fileKeys.Add(file.FileKey))
+                            {
+                                throw new InvalidDataException($"Projection snapshot for tenant '{tenantId}' contains an invalid or duplicate row.");
+                            }
                         }
                     }
-                    catch (DeferredProjectionException ex)
+                    else if (baseOffset > 0)
                     {
-                        _logger.LogWarning(
-                            ex,
-                            "Deferred queue projection rebuild for tenant {TenantId} because the physical file could not be verified",
-                            tenantId);
+                        throw new InvalidOperationException(
+                            $"Projection rebuild for tenant '{tenantId}' requires a snapshot because the journal base offset is {baseOffset}.");
                     }
 
-                    await ReconcileQuotaCountsAfterRebuildAsync(tenantId, ct).ConfigureAwait(false);
-                }
-                catch (Exception ex) when (!(ex is OperationCanceledException && ct.IsCancellationRequested))
-                {
-                    await TryReconcileQuotaCountsAfterFailedRebuildAsync(tenantId).ConfigureAwait(false);
-                    throw;
-                }
+                    await ClearTenantProjectionAsync(tenantId, ct).ConfigureAwait(false);
+                    if (_quotaMaintenanceStore != null)
+                        await ResetQuotaProjectionAsync(tenantId, ct).ConfigureAwait(false);
 
-                await FlushDirtyCursorStateIfNeededAsync(tenantId, force: true, CancellationToken.None).ConfigureAwait(false);
+                    var restoredCursorOffset = await TryRestoreSnapshotAsync(tenantId, snapshot, ct).ConfigureAwait(false);
+                    cursorOffset = await NormalizeCursorOffsetAsync(tenantId, restoredCursorOffset ?? 0, ct).ConfigureAwait(false);
+                    await SaveCursorAsync(tenantId, cursorOffset, ct).ConfigureAwait(false);
+
+                    try
+                    {
+                        try
+                        {
+                            ProjectionCycleResult cycleResult;
+                            while ((cycleResult = await ProjectTenantCoreAsync(tenantId, ct).ConfigureAwait(false)).AdvancedCursorOffset.HasValue)
+                            {
+                                cursorOffset = cycleResult.AdvancedCursorOffset.Value;
+                                maintenanceWork = cycleResult.MaintenanceWork;
+                                gapRecovery ??= cycleResult.GapRecovery;
+                            }
+                        }
+                        catch (DeferredProjectionException ex)
+                        {
+                            _logger.LogWarning(
+                                ex,
+                                "Deferred queue projection rebuild for tenant {TenantId} because the physical file could not be verified",
+                                tenantId);
+                        }
+
+                        await ReconcileQuotaCountsAfterRebuildAsync(tenantId, ct).ConfigureAwait(false);
+                    }
+                    catch (Exception ex) when (!(ex is OperationCanceledException && ct.IsCancellationRequested))
+                    {
+                        await TryReconcileQuotaCountsAfterFailedRebuildAsync(tenantId).ConfigureAwait(false);
+                        throw;
+                    }
+
+                    await FlushDirtyCursorStateIfNeededAsync(tenantId, force: true, CancellationToken.None).ConfigureAwait(false);
+                }
+                finally
+                {
+                    projectionLock.Release();
+                }
             }
             finally
             {
-                projectionLock.Release();
+                maintenanceLock.Release();
             }
 
             if (gapRecovery != null)
@@ -1548,6 +1739,11 @@ namespace Locus.Storage
             return _tenantProjectionLocks.GetOrAdd(tenantId, _ => new SemaphoreSlim(1, 1));
         }
 
+        private SemaphoreSlim GetTenantMaintenanceLock(string tenantId)
+        {
+            return _tenantMaintenanceLocks.GetOrAdd(tenantId, _ => new SemaphoreSlim(1, 1));
+        }
+
         private string GetCursorPath(string tenantId)
         {
             return _fileSystem.Path.Combine(_options.QueueDirectory, tenantId, "projector.cursor.json");
@@ -1702,12 +1898,48 @@ namespace Locus.Storage
 
         private async Task ExecuteProjectionMaintenanceAsync(ProjectionMaintenanceWork maintenanceWork, CancellationToken ct)
         {
-            await PersistSnapshotAsync(maintenanceWork.SnapshotCapture, ct).ConfigureAwait(false);
+            var tenantId = maintenanceWork.SnapshotCapture.TenantId;
+            var maintenanceLock = GetTenantMaintenanceLock(tenantId);
+            await maintenanceLock.WaitAsync(ct).ConfigureAwait(false);
+            try
+            {
+                await ExecuteProjectionMaintenanceCoreAsync(maintenanceWork, ct).ConfigureAwait(false);
+            }
+            finally
+            {
+                maintenanceLock.Release();
+            }
+        }
+
+        private async Task ExecuteProjectionMaintenanceCoreAsync(ProjectionMaintenanceWork maintenanceWork, CancellationToken ct)
+        {
+            var snapshotCapture = maintenanceWork.SnapshotCapture;
+            var tenantId = snapshotCapture.TenantId;
+            var projectionLock = GetTenantProjectionLock(tenantId);
+            await projectionLock.WaitAsync(ct).ConfigureAwait(false);
+            try
+            {
+                var baseOffset = await _journal.GetBaseOffsetAsync(tenantId, ct).ConfigureAwait(false);
+                if (snapshotCapture.CursorOffset < baseOffset)
+                    return;
+
+                var currentCursorOffset = await LoadCursorAsync(tenantId, ct).ConfigureAwait(false);
+                if (currentCursorOffset < baseOffset)
+                    currentCursorOffset = baseOffset;
+                if (currentCursorOffset != snapshotCapture.CursorOffset)
+                    return;
+            }
+            finally
+            {
+                projectionLock.Release();
+            }
+
+            await PersistSnapshotAsync(snapshotCapture, ct).ConfigureAwait(false);
 
             if (maintenanceWork.CompactAfterSnapshot)
             {
                 await _journal
-                    .CompactAsync(maintenanceWork.SnapshotCapture.TenantId, maintenanceWork.SnapshotCapture.CursorOffset, ct)
+                    .CompactAsync(tenantId, snapshotCapture.CursorOffset, ct)
                     .ConfigureAwait(false);
             }
         }
@@ -1719,16 +1951,32 @@ namespace Locus.Storage
             if (snapshotDirectory is string directory && directory.Length > 0 && !_fileSystem.Directory.Exists(directory))
                 _fileSystem.Directory.CreateDirectory(directory);
 
+            var metadata = snapshotCapture.Metadata;
+            List<FileMetadata> files;
+            if (_projectionStore is MetadataRepositoryQueueProjectionStore
+                && metadata is List<FileMetadata> detachedFiles)
+            {
+                // The built-in repository snapshot is already detached and ordered by CreatedAt
+                // then ordinal FileKey; serialize it directly instead of cloning and sorting the
+                // whole tenant a second time.
+                files = detachedFiles;
+            }
+            else
+            {
+                // Custom stores may expose shared hot instances and do not guarantee ordering.
+                files = metadata
+                    .OrderBy(item => item.CreatedAt)
+                    .ThenBy(item => item.FileKey, StringComparer.Ordinal)
+                    .Select(item => item.Clone())
+                    .ToList();
+            }
+
             var snapshot = new ProjectionSnapshot
             {
                 TenantId = snapshotCapture.TenantId,
                 CreatedAtUtc = DateTime.UtcNow,
                 CursorOffset = snapshotCapture.CursorOffset,
-                Files = snapshotCapture.Metadata
-                    .OrderBy(item => item.CreatedAt)
-                    .ThenBy(item => item.FileKey, StringComparer.Ordinal)
-                    .Select(item => item.Clone())
-                    .ToList()
+                Files = files
             };
 
             var tempPath = snapshotPath + ".tmp";
@@ -1741,9 +1989,11 @@ namespace Locus.Storage
             await ReplaceFileAtomicallyAsync(tempPath, snapshotPath, ct).ConfigureAwait(false);
         }
 
-        private async Task<long?> TryRestoreSnapshotAsync(string tenantId, CancellationToken ct)
+        private async Task<long?> TryRestoreSnapshotAsync(
+            string tenantId,
+            ProjectionSnapshot? snapshot,
+            CancellationToken ct)
         {
-            var snapshot = await LoadSnapshotAsync(tenantId, ct).ConfigureAwait(false);
             if (snapshot == null)
                 return null;
 
@@ -1778,10 +2028,11 @@ namespace Locus.Storage
                 using (var stream = _fileSystem.File.Open(snapshotPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
                 {
                     var snapshot = await JsonSerializer.DeserializeAsync<ProjectionSnapshot>(stream, JsonOptions, ct).ConfigureAwait(false);
-                    if (snapshot == null || !string.Equals(snapshot.TenantId, tenantId, StringComparison.Ordinal))
+                    if (snapshot == null
+                        || snapshot.Files == null
+                        || !string.Equals(snapshot.TenantId, tenantId, StringComparison.Ordinal))
                         return null;
 
-                    snapshot.Files ??= new System.Collections.Generic.List<FileMetadata>();
                     return snapshot;
                 }
             }
@@ -2281,8 +2532,10 @@ namespace Locus.Storage
 
             public DateTime CreatedAtUtc { get; set; }
 
+            [JsonRequired]
             public long CursorOffset { get; set; }
 
+            [JsonRequired]
             public System.Collections.Generic.List<FileMetadata> Files { get; set; } = new System.Collections.Generic.List<FileMetadata>();
         }
 

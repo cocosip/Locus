@@ -120,9 +120,20 @@ namespace Locus.Storage
             return _repository.GetByTenantAsync(tenantId, skip, take, ct);
         }
 
+        /// <summary>
+        /// Captures all projected metadata for a tenant, including persisted cold rows and the hot
+        /// in-memory overlay.
+        /// </summary>
+        /// <remarks>
+        /// Delegates to the repository's synchronous snapshot capture, which flushes queued
+        /// write-behind rows for the tenant and then reads persisted rows and hot metadata under
+        /// the tenant database lock into a detached list. The result is ordered by
+        /// <c>CreatedAt</c>, then <c>FileKey</c> using ordinal comparison, and represents the state
+        /// captured at that lock boundary; writes committed after capture are not reflected.
+        /// </remarks>
         IReadOnlyList<FileMetadata> IProjectionSnapshotSource.CaptureProjectedFilesSnapshot(string tenantId)
         {
-            return _repository.SnapshotTenantMetadataRaw(tenantId);
+            return _repository.CaptureTenantSnapshot(tenantId, CancellationToken.None);
         }
 
         /// <inheritdoc/>

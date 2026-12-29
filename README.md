@@ -24,10 +24,17 @@ matching the consuming project's target framework, and each asset declares a mat
 
 | Target | Microsoft.Extensions / System packages | Microsoft.Data.Sqlite | SQLitePCLRaw |
 |---|---|---|---|
-| `netstandard2.0` | `[10.0.0,11.0.0)` | `[10.0.0,11.0.0)` | `[2.1.14,)` |
+| `netstandard2.0` | `[10.0.0,11.0.0)` (`System.Text.Json` is `[10.0.16,11.0.0)`) | `[10.0.0,11.0.0)` | `[2.1.14,)` |
 | `net8.0` | `[8.0.0,9.0.0)` (`System.Text.Json` is `[8.0.6,9.0.0)`) | `[8.0.0,9.0.0)` | `[2.1.14,)` |
 | `net9.0` | `[9.0.0,10.0.0)` | `[9.0.0,10.0.0)` | `[2.1.14,)` |
-| `net10.0` | `[10.0.0,11.0.0)` | `[10.0.0,11.0.0)` | `[3.0.5,)` |
+| `net10.0` | `[10.0.0,11.0.0)` (`System.Text.Json` is `[10.0.16,11.0.0)`) | `[10.0.0,11.0.0)` | `[3.0.5,)` |
+
+The table lists the project and restore dependency ranges declared by Locus, not necessarily the
+dependency groups inside the packed `.nupkg`. In the verified 2.3.0 package, the .NET SDK prunes
+`System.Text.Json`, `System.Threading.Channels`, and `System.Diagnostics.DiagnosticSource` from the
+`net8.0`/`net9.0`/`net10.0` dependency groups because those assemblies ship in the shared framework;
+on `netstandard2.0` they are included explicitly. Keep the consuming .NET runtime patched, since
+those shared-framework assemblies come from the runtime.
 
 Dependency declarations use ranges rather than pinned patch versions: the lower bound drops to that
 TFM's first version, except where security fixes raise it (net8's `System.Text.Json` starts at
@@ -46,6 +53,34 @@ ranges above are spelled out in the build props for readability, not because the
 
 A `netstandard2.0` library compiles against the `netstandard2.0` asset; when a .NET 8/9/10 application
 consumes it, NuGet resolves the application's own target framework asset instead.
+
+## Upgrading to 2.3.0
+
+Locus 2.3.0 is a backward-compatible minor release. No manual database migration or configuration
+change is required.
+
+- **Queue projection concurrency** - `QueueEventJournal.MaxConcurrentTenantProjections` defaults to
+  `1`, which projects tenants sequentially; every value keeps per-tenant journal projection
+  serialized. Set a value greater than `1` to opt into bounded cross-tenant parallelism;
+  `MaxTenantsPerCycle` and `MaxProjectionTimePerCycle` still bound each cycle, and non-positive
+  values are rejected.
+- **Complete snapshots and rebuild guard** - Projection snapshots now capture complete hot and cold
+  metadata. Rebuild after journal compaction requires a valid snapshot; a missing, malformed, or
+  inconsistent snapshot is rejected without clearing existing rows.
+- **Tenant-scoped persistence and fixes** - Persistence and recovery operations are scoped to the
+  tenant being processed, and cancellation, file-lease, and quota handling fixes reduce cross-tenant
+  interference and stale state.
+- **Import-operation index** - The built-in metadata store creates a SQLite expression index for
+  import-operation lookups on demand the first time a tenant is queried. This requires SQLite JSON
+  support (`json_valid`/`json_extract`) and adds a one-time index build cost per tenant; no manual
+  migration is needed because the index is created with `CREATE INDEX IF NOT EXISTS`. Custom metadata
+  or projection stores that do not implement the import-operation index contract keep the existing
+  fallback behavior.
+- **Verification** - Run tests through Microsoft.Testing.Platform with
+  `dotnet test --solution Locus.slnx` (or
+  `dotnet test --project tests/Locus.Storage.Tests/Locus.Storage.Tests.csproj` for one project), and
+  run benchmarks with `dotnet run -c Release --project tests/Locus.Benchmarks -- ...` (using
+  `--filter` for a specific benchmark class).
 
 ## Key Concepts
 
@@ -490,28 +525,26 @@ while (true)
 
 ### Benchmark Results
 
-Performance benchmarks run with BenchmarkDotNet; each table notes the machine and date it was measured on.
-The authoritative per-class, per-run results (including environment details) live in
-
-Benchmarks are machine- and commit-specific; numbers move whenever the measured code or the harness changes. This file therefore keeps no copied results. The benchmark project ([`tests/Locus.Benchmarks`](tests/Locus.Benchmarks)) is the single source of truth: run it on the target hardware and record the BenchmarkDotNet `-report-github.md` artifact with the commit, .NET version, OS and host, or attach it to the pull request that changes a measured path.
+Performance benchmarks run with BenchmarkDotNet and are machine- and commit-specific. This file
+therefore keeps no copied results. The benchmark project ([`tests/Locus.Benchmarks`](tests/Locus.Benchmarks))
+is the single source of truth: run it on the target hardware and record the BenchmarkDotNet
+`-report-github.md` artifact with the commit, .NET version, OS and host, or attach it to the pull
+request that changes a measured path.
 
 The benchmark classes, filters and parameter matrices are listed in [`tests/Locus.Benchmarks/README.md`](tests/Locus.Benchmarks/README.md), together with the metric definitions and the current hot-path expectations (queue journal append/flush, metadata write-behind, directory quota CAS, volume health caching, tenant cache).
-These numbers were collected on 2026-04-09 with BenchmarkDotNet v0.15.8, .NET 10.0.5, Windows 11 25H2,
-on an Intel Core Ultra 9 185H host, and the runs were executed outside the sandbox as requested.
 
 ### Running Benchmarks
 
 ```bash
-cd tests/Locus.Benchmarks
-dotnet run -c Release
+dotnet run -c Release --project tests/Locus.Benchmarks
 
 # Run specific benchmark class
-dotnet run -c Release --filter "Locus.Benchmarks.MetadataRepositoryBenchmarks*"
-dotnet run -c Release --filter "Locus.Benchmarks.DirectoryQuotaBenchmarks*"
-dotnet run -c Release --filter "Locus.Benchmarks.TenantManagerBenchmarks*"
-dotnet run -c Release --filter "Locus.Benchmarks.StoragePoolWriteThroughputBenchmarks*"
-dotnet run -c Release --filter "Locus.Benchmarks.StoragePoolConcurrencyBenchmarks*"
-dotnet run -c Release --filter "Locus.Benchmarks.VolumeHealthCheckBenchmarks*"
+dotnet run -c Release --project tests/Locus.Benchmarks --filter "Locus.Benchmarks.MetadataRepositoryBenchmarks*"
+dotnet run -c Release --project tests/Locus.Benchmarks --filter "Locus.Benchmarks.DirectoryQuotaBenchmarks*"
+dotnet run -c Release --project tests/Locus.Benchmarks --filter "Locus.Benchmarks.TenantManagerBenchmarks*"
+dotnet run -c Release --project tests/Locus.Benchmarks --filter "Locus.Benchmarks.StoragePoolWriteThroughputBenchmarks*"
+dotnet run -c Release --project tests/Locus.Benchmarks --filter "Locus.Benchmarks.StoragePoolConcurrencyBenchmarks*"
+dotnet run -c Release --project tests/Locus.Benchmarks --filter "Locus.Benchmarks.VolumeHealthCheckBenchmarks*"
 ```
 
 See [Benchmark README](tests/Locus.Benchmarks/README.md) for detailed analysis.
@@ -594,8 +627,8 @@ The test projects multi-target `net8.0;net9.0;net10.0`, so the full suite runs o
 runtime and dependency line. `Locus.NetStandardSmoke` is a compile-only guard for the `netstandard2.0`
 asset and its 10.x dependency group.
 
-Use `dotnet test Locus.slnx --no-build` after a successful build, or run a focused project such as
-`dotnet test tests/Locus.Storage.Tests/Locus.Storage.Tests.csproj --no-restore` while working on storage
+Use `dotnet test --solution Locus.slnx --no-build` after a successful build, or run a focused project such as
+`dotnet test --project tests/Locus.Storage.Tests/Locus.Storage.Tests.csproj --no-restore` while working on storage
 regressions.
 
 ## Implementation Status
@@ -633,7 +666,7 @@ dotnet build Locus.slnx
 dotnet build Locus.slnx -c Release
 
 # Run tests
-dotnet test Locus.slnx
+dotnet test --solution Locus.slnx
 
 # Pack NuGet package (includes all components)
 dotnet pack src/Locus/Locus.csproj -c Release

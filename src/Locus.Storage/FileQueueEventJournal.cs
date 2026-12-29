@@ -417,7 +417,7 @@ namespace Locus.Storage
 
         private TenantWriterState GetOrCreateTenantWriter(string tenantId, bool ensureWorkerStarted)
         {
-            var writer = _tenantWriters.GetOrAdd(tenantId, id => new TenantWriterState(id));
+            var writer = _tenantWriters.GetOrAdd(tenantId, id => new TenantWriterState(id, _maxPendingRequests));
             if (ensureWorkerStarted)
                 EnsureTenantWriterStarted(writer);
 
@@ -485,6 +485,7 @@ namespace Locus.Storage
             }
             finally
             {
+                writer.StopAcceptingRequests();
                 var stoppedException = new OperationCanceledException(
                     $"The queue journal writer for tenant '{writer.TenantId}' stopped before the append completed.");
                 if (dequeuedRequest != null)
@@ -563,20 +564,28 @@ namespace Locus.Storage
                 var totalBytes = firstRequest.EstimatedBytes;
                 var sawBacklog = !writer.PendingRequests.IsEmpty;
 
-                if (_linger <= TimeSpan.Zero)
+                if (!IsBatchBudgetReached(totalRecords, totalBytes)
+                    && DrainQueuedRequests(writer, batch, ref totalRecords, ref totalBytes))
                 {
-                    DrainQueuedRequests(writer, batch, ref totalRecords, ref totalBytes);
+                    sawBacklog = true;
+                }
+
+                if (_linger <= TimeSpan.Zero
+                    || IsBatchBudgetReached(totalRecords, totalBytes)
+                    || !sawBacklog
+                    || HasPendingRequestThatExceedsBudget(writer, totalRecords, totalBytes))
+                {
                     return batch;
                 }
 
                 var deadlineUtc = DateTime.UtcNow + _linger;
-                while (true)
+                while (!writer.ShutdownRequested)
                 {
-                    if (DrainQueuedRequests(writer, batch, ref totalRecords, ref totalBytes))
-                        sawBacklog = true;
-
-                    if (totalRecords >= _maxBatchRecords || totalBytes >= _maxBatchBytes || !sawBacklog)
+                    if (IsBatchBudgetReached(totalRecords, totalBytes)
+                        || HasPendingRequestThatExceedsBudget(writer, totalRecords, totalBytes))
+                    {
                         break;
+                    }
 
                     var remaining = deadlineUtc - DateTime.UtcNow;
                     if (remaining <= TimeSpan.Zero)
@@ -586,14 +595,7 @@ namespace Locus.Storage
                     if (!signaled)
                         break;
 
-                    if (writer.PendingRequests.TryDequeue(out var nextRequest))
-                    {
-                        batch.Add(nextRequest);
-                        totalRecords += nextRequest.RecordCount;
-                        totalBytes += nextRequest.EstimatedBytes;
-                        sawBacklog = true;
-                        writer.NotifyCapacityReleased();
-                    }
+                    DrainQueuedRequests(writer, batch, ref totalRecords, ref totalBytes);
                 }
 
                 return batch;
@@ -614,17 +616,39 @@ namespace Locus.Storage
             ref int totalBytes)
         {
             var drainedAny = false;
-            while (totalRecords < _maxBatchRecords
-                && totalBytes < _maxBatchBytes
-                && TryDequeuePendingRequest(writer, out var nextRequest))
+            while (writer.PendingRequests.TryPeek(out var nextRequest)
+                && nextRequest != null
+                && CanAddToBatch(nextRequest, totalRecords, totalBytes)
+                && TryDequeuePendingRequest(writer, out var dequeuedRequest))
             {
-                batch.Add(nextRequest);
-                totalRecords += nextRequest.RecordCount;
-                totalBytes += nextRequest.EstimatedBytes;
+                batch.Add(dequeuedRequest);
+                totalRecords += dequeuedRequest.RecordCount;
+                totalBytes += dequeuedRequest.EstimatedBytes;
                 drainedAny = true;
             }
 
             return drainedAny;
+        }
+
+        private bool IsBatchBudgetReached(int totalRecords, int totalBytes)
+        {
+            return totalRecords >= _maxBatchRecords || totalBytes >= _maxBatchBytes;
+        }
+
+        private bool HasPendingRequestThatExceedsBudget(TenantWriterState writer, int totalRecords, int totalBytes)
+        {
+            if (!writer.PendingRequests.TryPeek(out var nextRequest) || nextRequest == null)
+                return false;
+
+            return !CanAddToBatch(nextRequest, totalRecords, totalBytes);
+        }
+
+        private bool CanAddToBatch(PendingAppendRequest request, int totalRecords, int totalBytes)
+        {
+            // Requests are atomic: a request larger than the budget is written by itself, while
+            // smaller requests are only coalesced when the whole request fits the remaining budget.
+            return request.RecordCount <= _maxBatchRecords - totalRecords
+                && request.EstimatedBytes <= _maxBatchBytes - totalBytes;
         }
 
         private bool TryDequeuePendingRequest(
@@ -637,7 +661,7 @@ namespace Locus.Storage
                 if (!signalAlreadyConsumed)
                     writer.Signal.Wait(0);
 
-                writer.NotifyCapacityReleased();
+                writer.ReleasePendingSlot();
                 return true;
             }
 
@@ -654,16 +678,18 @@ namespace Locus.Storage
             {
                 using (await AcquireTenantJournalLockAsync(writer.TenantId, writer.Cancellation.Token).ConfigureAwait(false))
                 {
-                    // Durable appends re-open the journal per batch: another instance may have
-                    // atomically replaced queue.log during compaction, and a cached handle would
-                    // keep writing to the replaced file.
+                    // Durable re-opens the journal per batch. Balanced/Async may reuse the handle
+                    // only after the state and repair checks below prove it still matches this
+                    // locked view; another instance may have appended interleaved records or
+                    // atomically replaced queue.log during compaction.
                     if (_ackMode == QueueEventJournalAckMode.Durable)
                         CloseTenantAppendStream(writer);
 
                     var state = LoadJournalStateForLockedOperation(writer.TenantId, allowJournalScanCatchUp: true);
                     await RepairCorruptTailCoreAsync(writer.TenantId, state, appendLock, writer.Cancellation.Token, lockAlreadyHeld: true).ConfigureAwait(false);
-                    var stream = EnsureAppendStream(writer);
+                    var stream = GetOrOpenAppendStream(writer, state);
                     var shouldFlushBeforeAck = ShouldFlushBeforeAck(writer);
+                    var keepStreamOpen = false;
 
                     // Both shapes serialize here and then share one write/flush/metrics/completion
                     // path, so no exit can skip CompleteRequests and strand an awaiter.
@@ -696,12 +722,20 @@ namespace Locus.Storage
                         }
 
                         await stream.WriteAsync(buffer, 0, length, writer.Cancellation.Token).ConfigureAwait(false);
-                        state.TailOffset += length;
 
                         if (shouldFlushBeforeAck)
+                        {
                             await FlushAppendStreamCoreAsync(writer).ConfigureAwait(false);
+                        }
                         else
+                        {
+                            // Hand any managed FileStream buffer to the OS before the file lock is
+                            // released, without fsyncing so Balanced/Async ack contracts stay intact.
+                            await stream.FlushAsync(writer.Cancellation.Token).ConfigureAwait(false);
                             writer.HasUnflushedData = true;
+                        }
+
+                        state.TailOffset += length;
 
                         // Persist the state only after the bytes are visible in the journal file: the
                         // state save rescans the file, so saving first would drop the new tail offset.
@@ -713,10 +747,13 @@ namespace Locus.Storage
                         QueueJournalOperationMetrics.RecordAppendBatch(length, durationTicks);
                         RecordObservedAppendBatch(recordCount, length, durationTicks);
                         CompleteRequests(batch);
+                        keepStreamOpen = _ackMode != QueueEventJournalAckMode.Durable;
                     }
                     finally
                     {
                         serializedBatch?.Dispose();
+                        if (!keepStreamOpen)
+                            CloseTenantAppendStream(writer);
                     }
                 }
             }
@@ -728,66 +765,22 @@ namespace Locus.Storage
 
         private async Task EnqueueWithBackpressureAsync(TenantWriterState writer, PendingAppendRequest request, CancellationToken ct)
         {
-            while (true)
+            ct.ThrowIfCancellationRequested();
+            await writer.WaitForPendingSlotAsync(ct).ConfigureAwait(false);
+
+            var enqueued = false;
+            try
             {
                 ct.ThrowIfCancellationRequested();
+                if (!writer.TryEnqueue(request))
+                    throw writer.CreateStoppedException();
 
-                if (Volatile.Read(ref writer.WorkerStarted) == 1 && writer.WorkerTask.IsCompleted)
-                {
-                    throw new InvalidOperationException(
-                        $"The queue journal writer for tenant '{writer.TenantId}' has stopped; the append was rejected.");
-                }
-
-                if (writer.PendingRequests.Count < _maxPendingRequests)
-                {
-                    writer.Enqueue(request);
-
-                    if (Volatile.Read(ref writer.WorkerStarted) == 1 && writer.WorkerTask.IsCompleted)
-                    {
-                        // The writer exited between the liveness check and the enqueue. Nobody will
-                        // drain the request now, so fail it explicitly instead of hanging the caller.
-                        FailRequests(new[] { request }, new OperationCanceledException(
-                            $"The queue journal writer for tenant '{writer.TenantId}' stopped before the append completed."));
-                        throw new InvalidOperationException(
-                            $"The queue journal writer for tenant '{writer.TenantId}' has stopped; the append was rejected.");
-                    }
-
-                    return;
-                }
-
-                // Bounded queue: apply backpressure instead of letting an ack mode that returns
-                // before the write completes grow the queue without limit. The waiter is registered
-                // before the depth is rechecked so a slot freed in between cannot be missed, and the
-                // recheck also absorbs wakeups that were meant for the writer's own Signal.
-                var capacityReleased = writer.RegisterCapacityWaiter();
-                try
-                {
-                    if (writer.PendingRequests.Count < _maxPendingRequests)
-                        continue;
-
-                    await WaitForCapacityAsync(capacityReleased, ct).ConfigureAwait(false);
-                }
-                finally
-                {
-                    writer.UnregisterCapacityWaiter();
-                }
+                enqueued = true;
             }
-        }
-
-        private static async Task WaitForCapacityAsync(Task capacityReleased, CancellationToken ct)
-        {
-            if (!ct.CanBeCanceled)
+            finally
             {
-                await capacityReleased.ConfigureAwait(false);
-                return;
-            }
-
-            var cancellation = new TaskCompletionSource<object?>(TaskCreationOptions.RunContinuationsAsynchronously);
-            using (ct.Register(static state => ((TaskCompletionSource<object?>)state!).TrySetResult(null), cancellation))
-            {
-                // Task.WaitAsync is unavailable on netstandard2.0, so race the signal against
-                // cancellation and let the caller's loop observe the cancellation.
-                await Task.WhenAny(capacityReleased, cancellation.Task).ConfigureAwait(false);
+                if (!enqueued)
+                    writer.ReleasePendingSlot();
             }
         }
 
@@ -830,7 +823,22 @@ namespace Locus.Storage
             return SerializeBatch(state, batchRecords);
         }
 
-        private Stream EnsureAppendStream(TenantWriterState writer)
+        private Stream GetOrOpenAppendStream(TenantWriterState writer, JournalState state)
+        {
+            var stream = writer.AppendStream;
+            if (stream != null
+                && ReferenceEquals(writer.AppendState, state)
+                && stream.CanSeek
+                && stream.Position == state.TailOffset - state.BaseOffset)
+            {
+                return stream;
+            }
+
+            CloseTenantAppendStream(writer);
+            return EnsureAppendStream(writer, state);
+        }
+
+        private Stream EnsureAppendStream(TenantWriterState writer, JournalState? appendState)
         {
             if (writer.AppendStream != null)
                 return writer.AppendStream;
@@ -839,13 +847,14 @@ namespace Locus.Storage
             if (!_fileSystem.Directory.Exists(tenantDirectory))
                 _fileSystem.Directory.CreateDirectory(tenantDirectory);
 
-            writer.AppendStream = _fileSystem.File.Open(
+            var stream = _fileSystem.File.Open(
                 GetJournalPath(writer.TenantId),
                 FileMode.Append,
                 FileAccess.Write,
                 FileShare.ReadWrite | FileShare.Delete);
-            writer.LastFlushUtc = DateTime.UtcNow;
-            return writer.AppendStream;
+            writer.AppendStream = stream;
+            writer.AppendState = appendState;
+            return stream;
         }
 
         private bool ShouldFlushBeforeAck(TenantWriterState writer)
@@ -929,7 +938,7 @@ namespace Locus.Storage
                     return;
                 }
 
-                EnsureAppendStream(writer);
+                EnsureAppendStream(writer, appendState: null);
                 reopenedForFlush = true;
             }
 
@@ -991,18 +1000,16 @@ namespace Locus.Storage
 
         private void FailPendingRequests(TenantWriterState writer, Exception exception)
         {
+            writer.StopAcceptingRequests();
             var failedRecords = 0;
             while (writer.PendingRequests.TryDequeue(out var request))
             {
                 failedRecords += request.RecordCount;
+                writer.ReleasePendingSlot();
                 request.TrySetException(exception);
             }
 
             QueueJournalMetrics.RecordAppendFailed(failedRecords);
-
-            // The queue was drained, so blocked appenders must wake up and observe the stopped writer
-            // instead of waiting for a slot that will never be reused.
-            writer.NotifyCapacityReleased();
         }
 
         private string ValidateAppendBatch(IReadOnlyList<QueueEventRecord> records)
@@ -1113,6 +1120,7 @@ namespace Locus.Storage
         {
             var stream = writer.AppendStream;
             writer.AppendStream = null;
+            writer.AppendState = null;
             if (stream == null)
                 return;
 
@@ -1352,7 +1360,7 @@ namespace Locus.Storage
                     {
                         var expectedLength = Math.Max(0, state.TailOffset - state.BaseOffset);
                         var fileLength = _fileSystem.FileInfo.New(path).Length;
-                        if (fileLength > expectedLength)
+                        if (fileLength != expectedLength)
                             return ReloadJournalStateFromDisk(tenantId, scanJournal: true);
                     }
                 }
@@ -1638,7 +1646,12 @@ namespace Locus.Storage
                             await FlushAppendStreamWithoutTakingLockAsync(tenantId, CancellationToken.None).ConfigureAwait(false);
 
                             if (_dirtyStateTenants.ContainsKey(tenantId))
-                                SaveJournalState(tenantId, LoadJournalState(tenantId));
+                            {
+                                // Another instance may have compacted the journal while this writer
+                                // held dirty state in memory; refresh from disk (with journal
+                                // catch-up) under the file lock before persisting the state.
+                                SaveJournalState(tenantId, LoadJournalStateForLockedOperation(tenantId, allowJournalScanCatchUp: true));
+                            }
                         }
                     }
                     finally
@@ -1850,16 +1863,18 @@ namespace Locus.Storage
 
         private sealed class TenantWriterState
         {
-            private readonly object _capacitySync = new object();
-            private TaskCompletionSource<object?> _capacityReleased = CreateCapacitySignal();
-            private int _capacityWaiters;
+            private readonly SemaphoreSlim _pendingSlots;
+            private readonly object _lifecycleSync = new object();
+            private readonly CancellationTokenSource _stopAcceptingSource = new CancellationTokenSource();
+            private bool _acceptingRequests = true;
 
-            public TenantWriterState(string tenantId)
+            public TenantWriterState(string tenantId, int maxPendingRequests)
             {
                 TenantId = tenantId ?? throw new ArgumentNullException(nameof(tenantId));
                 PendingRequests = new ConcurrentQueue<PendingAppendRequest>();
                 Signal = new SemaphoreSlim(0);
                 Cancellation = new CancellationTokenSource();
+                _pendingSlots = new SemaphoreSlim(maxPendingRequests, maxPendingRequests);
                 LastFlushUtc = DateTime.UtcNow;
             }
 
@@ -1879,6 +1894,8 @@ namespace Locus.Storage
 
             public Stream? AppendStream { get; set; }
 
+            public JournalState? AppendState { get; set; }
+
             public bool HasUnflushedData { get; set; }
 
             public DateTime LastFlushUtc { get; set; }
@@ -1887,64 +1904,94 @@ namespace Locus.Storage
 
             public bool ShutdownRequested => _shutdownRequested;
 
-            public void Enqueue(PendingAppendRequest request)
+            public async Task WaitForPendingSlotAsync(CancellationToken ct)
             {
-                PendingRequests.Enqueue(request);
-                Signal.Release();
-            }
-
-            /// <summary>
-            /// Registers an appender that is waiting for a free queue slot and returns the signal it
-            /// has to await. The caller rechecks the queue depth after registering.
-            /// </summary>
-            public Task RegisterCapacityWaiter()
-            {
-                lock (_capacitySync)
+                CancellationToken stopToken;
+                lock (_lifecycleSync)
                 {
-                    _capacityWaiters++;
-                    return _capacityReleased.Task;
+                    if (!_acceptingRequests)
+                        throw CreateStoppedException();
+
+                    stopToken = _stopAcceptingSource.Token;
                 }
-            }
 
-            public void UnregisterCapacityWaiter()
-            {
-                lock (_capacitySync)
-                    _capacityWaiters--;
-            }
-
-            /// <summary>
-            /// Wakes every appender waiting for capacity. Callers release it whenever a request
-            /// leaves the queue, so a blocked append can never miss a freed slot.
-            /// </summary>
-            public void NotifyCapacityReleased()
-            {
-                // Dequeues happen for every written record, so keep the no-waiter case allocation free.
-                if (Volatile.Read(ref _capacityWaiters) == 0)
+                // Fast path for the common uncontended case: Wait(0) avoids allocating a linked
+                // CancellationTokenSource. StopAcceptingRequests may race after the state check,
+                // but TryEnqueue rechecks _acceptingRequests and the caller releases the slot.
+                if (_pendingSlots.Wait(0))
                     return;
 
-                TaskCompletionSource<object?> released;
-                lock (_capacitySync)
+                using (var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, stopToken))
                 {
-                    if (_capacityWaiters == 0)
-                        return;
+                    try
+                    {
+                        await _pendingSlots.WaitAsync(linked.Token).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        throw;
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        throw CreateStoppedException();
+                    }
+                }
+            }
 
-                    released = _capacityReleased;
-                    _capacityReleased = CreateCapacitySignal();
+            public bool TryEnqueue(PendingAppendRequest request)
+            {
+                lock (_lifecycleSync)
+                {
+                    if (!_acceptingRequests)
+                        return false;
+
+                    PendingRequests.Enqueue(request);
+                    Signal.Release();
+                    return true;
+                }
+            }
+
+            public void ReleasePendingSlot()
+            {
+                _pendingSlots.Release();
+            }
+
+            public void StopAcceptingRequests()
+            {
+                CancellationTokenSource? stopSource = null;
+                lock (_lifecycleSync)
+                {
+                    if (_acceptingRequests)
+                    {
+                        _acceptingRequests = false;
+                        stopSource = _stopAcceptingSource;
+                    }
                 }
 
-                released.TrySetResult(null);
+                if (stopSource != null)
+                {
+                    try
+                    {
+                        stopSource.Cancel();
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                    }
+                }
+            }
+
+            public InvalidOperationException CreateStoppedException()
+            {
+                return new InvalidOperationException(
+                    $"The queue journal writer for tenant '{TenantId}' has stopped; the append was rejected.");
             }
 
             public void RequestShutdown()
             {
+                StopAcceptingRequests();
                 _shutdownRequested = true;
                 Signal.Release();
-                NotifyCapacityReleased();
-            }
-
-            private static TaskCompletionSource<object?> CreateCapacitySignal()
-            {
-                return new TaskCompletionSource<object?>(TaskCreationOptions.RunContinuationsAsynchronously);
             }
         }
 
@@ -2107,7 +2154,7 @@ namespace Locus.Storage
                         {
                             using (AcquireTenantJournalLockAsync(tenantId, CancellationToken.None).GetAwaiter().GetResult())
                             {
-                                SaveJournalState(tenantId, LoadJournalState(tenantId), rescanJournal: true);
+                                SaveJournalState(tenantId, LoadJournalStateForLockedOperation(tenantId, allowJournalScanCatchUp: true), rescanJournal: true);
                             }
                         }
                         finally

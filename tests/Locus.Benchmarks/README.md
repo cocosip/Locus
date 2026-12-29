@@ -56,6 +56,13 @@ dotnet run -c Release --project tests/Locus.Benchmarks -- metadata-cold-start-me
 dotnet run -c Release --project tests/Locus.Benchmarks --filter "Locus.Benchmarks.QueueLogSingleRecordBenchmarks*"
 dotnet run -c Release --project tests/Locus.Benchmarks --filter "Locus.Benchmarks.QueueLogBurstBenchmarks*"
 
+# Async queue journal enqueue vs. background write/drain benchmark
+dotnet run -c Release --project tests/Locus.Benchmarks -- async-journal-drain --records 50000 --concurrency 16 --tenants 1
+dotnet run -c Release --project tests/Locus.Benchmarks -- async-journal-drain --records 50000 --concurrency 16 --tenants 8 --format BinaryV1
+
+# Mixed-tenant metadata persistence contention harness (targeted drains, p95/p99, throughput)
+dotnet run -c Release --project tests/Locus.Benchmarks -- metadata-mixed-tenant-contention --records 20000 --tenants 4 --concurrency 8 --drain-every 16 --cold-every 10
+
 # Phase A/B architecture benchmarks
 dotnet run -c Release --project tests/Locus.Benchmarks --filter "Locus.Benchmarks.WriteBurstEnqueueBenchmarks*"
 dotnet run -c Release --project tests/Locus.Benchmarks --filter "Locus.Benchmarks.StalePendingQueueBenchmarks*"
@@ -358,3 +365,75 @@ Record the resulting numbers with the run, as described in [Recording results](#
 
 Every run writes its own reports under `BenchmarkDotNet.Artifacts/results/`; attach the ones for the
 scenario you changed instead of copying values into this file.
+
+## Async queue journal drain command
+
+`async-journal-drain` exercises the production `FileQueueEventJournal` in
+`QueueEventJournalAckMode.Async` mode on a temporary directory and generates synthetic records
+in-process (no external data is copied). Both `async-journal-drain ...` and
+`--scenario async-journal-drain ...` are accepted.
+
+It reports:
+
+- **Async enqueue**: wall-clock time and records/s for all `AppendAsync` calls to return.
+- **Actual background written throughput**: production write-path diagnostics captured when the
+  enqueue phase ends (`AppendedRecordCount`, `AppendedBytes`, batch counts and append time).
+- **Durable drain**: time for `Dispose()` to stop the writers and flush all journal streams, plus
+  the remaining records and their drain-only throughput.
+- **Durable end-to-end**: total enqueue + durable drain time and records/s.
+- **Readback validation**: a fresh production journal instance reads every tenant journal from
+  byte offset 0 in batches and verifies the total and per-tenant record counts, unique file keys,
+  tenant/event fields, and contiguous per-tenant sequence numbers.
+
+Options:
+
+- `--records <count>` (default `50000`)
+- `--concurrency <count>` (default `16`)
+- `--tenants <count>` (default `1`; use values > 1 for multi-tenant fan-out)
+- `--format BinaryV1|JsonLines` (default `BinaryV1`)
+- `--linger-ms <ms>` (default `1`)
+- `--root <path>` (parent directory for a new unique run directory) and `--keep[=true|false]` to retain it
+
+By default the temporary root (including queue logs and state files) is deleted in `finally`.
+The command exits `0` on PASS and `2` on validation/runtime failure. Projection
+(`EnableProjection = false`) is disabled so the measurement isolates the journal append, writer
+and flush path; it is not a simulation of slow or remote storage.
+
+## Mixed-tenant metadata persistence contention command
+
+`metadata-mixed-tenant-contention` exercises the production `MetadataRepository` write-behind
+path with background persistence enabled (`enableBackgroundPersistence: true`) across multiple
+tenants on a temporary SQLite metadata directory. It generates synthetic metadata in-process
+(no external data is copied). Both `metadata-mixed-tenant-contention ...` and
+`--scenario metadata-mixed-tenant-contention ...` are accepted.
+
+The workload mixes:
+
+- **Hot writes**: `AddOrUpdateAsync` with `Pending` status (queued write-behind persistence).
+- **Cold writes**: every `--cold-every`-th per-tenant record is written with `Completed` status,
+  which invokes the production per-tenant targeted drain inside `AddOrUpdateAsync`.
+- **Targeted drains**: every `--drain-every`-th write per worker calls the production paged
+  `GetByTenantAsync(tenant, skip: 0, take: 1)` path, which triggers `DrainPersistenceQueueForTenant`
+  for that tenant concurrently with other tenants' background and targeted drains.
+
+It reports wall-clock throughput (writes/s, targeted drains/s, combined ops/s), durable
+dispose-drain time and end-to-end persist throughput (rows/s), and per-call latency summaries
+(mean, p50, p95, p99, max) separately for metadata writes and targeted drains. After dispose it
+reopens the repository with background persistence disabled and validates every expected row
+(count per tenant, file key uniqueness/tenant mapping, and status) via `GetByTenantAsync`.
+Each tenant database/schema is opened before timing starts so first-open schema creation does not
+skew p95/p99.
+
+Options:
+
+- `--records <count>` (default `20000` total metadata upserts)
+- `--tenants <count>` (default `4`)
+- `--concurrency <count>` (default `8`)
+- `--drain-every <n>` (default `16`; `0` disables explicit targeted drain probes)
+- `--cold-every <n>` (default `10`; `0` disables cold-status writes)
+- `--root <path>` (parent directory for a new unique run directory) and `--keep[=true|false]` to retain it
+
+By default the temporary metadata root is deleted in `finally`. The command exits `0` on PASS
+and `2` on validation/runtime failure. It measures a single repository instance on the local
+temporary filesystem without BenchmarkDotNet statistical warmup, and does not simulate
+cross-process contention or custom statistics stores.

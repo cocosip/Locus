@@ -11,7 +11,6 @@ using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
-using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Channels;
 using System.Threading.Tasks;
@@ -38,6 +37,7 @@ namespace Locus.Storage
         private readonly ISourceFileRelocator _sourceFileRelocator;
         private readonly string _configurationRoot;
         private readonly StringComparer _pathComparer;
+        private readonly FileDiscovery _fileDiscovery;
 
         // Track imported files to avoid duplicates: filepath -> fileKey
         private readonly ConcurrentDictionary<string, string> _importedFiles;
@@ -54,16 +54,13 @@ namespace Locus.Storage
         private long _lastImportedHistoryFlushUtcTicks;
         private long _lastImportedFilesPruneUtcTicks;
         private int _pruneInProgress;
-        private int _importedPruneCursor;
-        private string[]? _importedPruneSnapshot;
-        private readonly ConcurrentDictionary<string, PatternMatcherCacheEntry> _patternMatcherCache;
+        private string? _importedPruneCursor;
         private readonly ConcurrentDictionary<string, AutoCreateTenantDirectoryCacheEntry> _autoCreateTenantDirectoryCache;
         private readonly SemaphoreSlim _watcherCacheLock;
         private volatile IReadOnlyList<FileWatcherConfiguration>? _cachedWatchers;
         private long _watchersCacheExpiresAtTicks;
         private long _watchersCacheVersion;
         private readonly StringComparer _tenantIdComparer;
-        private readonly RegexOptions _patternRegexOptions;
 
         // Prune stale entries when the cache exceeds this size to prevent unbounded growth in Keep mode.
         private const int MaxImportedFilesCacheSize = 10_000;
@@ -160,9 +157,7 @@ namespace Locus.Storage
             _tenantIdComparer = isCaseInsensitivePlatform
                 ? StringComparer.OrdinalIgnoreCase
                 : StringComparer.Ordinal;
-            _patternRegexOptions = RegexOptions.CultureInvariant | RegexOptions.Compiled;
-            if (isCaseInsensitivePlatform)
-                _patternRegexOptions |= RegexOptions.IgnoreCase;
+            _fileDiscovery = new FileDiscovery(_fileSystem, _logger);
             _importedFiles = new ConcurrentDictionary<string, string>(pathComparer);
             _pendingImportedHistoryChannel = Channel.CreateBounded<ImportedHistoryOperation>(new BoundedChannelOptions(MaxImportedHistoryChannelSize)
             {
@@ -175,7 +170,6 @@ namespace Locus.Storage
             _pendingImportedHistoryReader = _pendingImportedHistoryChannel.Reader;
             _coalescedImportedHistoryOperations = new ConcurrentDictionary<string, ImportedHistoryOperation>(StringComparer.Ordinal);
             _watcherConfigurationMutationLock = new SemaphoreSlim(1, 1);
-            _patternMatcherCache = new ConcurrentDictionary<string, PatternMatcherCacheEntry>(StringComparer.Ordinal);
             _autoCreateTenantDirectoryCache = new ConcurrentDictionary<string, AutoCreateTenantDirectoryCacheEntry>(StringComparer.Ordinal);
             _historySaveLock = new SemaphoreSlim(1, 1);
             _watcherCacheLock = new SemaphoreSlim(1, 1);
@@ -253,55 +247,63 @@ namespace Locus.Storage
         private void PruneStaleImportedEntries()
         {
             if (Volatile.Read(ref _importedFilesCount) == 0)
-                return;
-
-            var directoryExistsCache = new Dictionary<string, bool>(StringComparer.Ordinal);
-            var snapshot = _importedPruneSnapshot;
-            if (snapshot == null || snapshot.Length == 0 || _importedPruneCursor >= snapshot.Length)
             {
-                snapshot = _importedFiles.Keys
-                    .Where(path => !string.IsNullOrWhiteSpace(path))
-                    .ToArray();
-                _importedPruneSnapshot = snapshot;
-                _importedPruneCursor = 0;
+                _importedPruneCursor = null;
+                return;
             }
 
-            if (snapshot.Length == 0)
-                return;
+            var directoryExistsCache = new Dictionary<string, bool>(StringComparer.Ordinal);
+            var cursor = _importedPruneCursor;
+            if (cursor != null && !_importedFiles.ContainsKey(cursor))
+            {
+                cursor = null;
+                _importedPruneCursor = null;
+            }
 
             int pruned = 0;
             var processed = 0;
-            while (_importedPruneCursor < snapshot.Length && processed < ImportedFilesPruneBudgetPerScan)
+            var resumed = cursor == null;
+            var budgetReached = false;
+            foreach (var kvp in _importedFiles)
             {
-                var key = snapshot[_importedPruneCursor++];
-                processed++;
+                var key = kvp.Key;
+                if (!resumed)
+                {
+                    if (string.Equals(key, cursor, StringComparison.Ordinal))
+                        resumed = true;
+                    continue;
+                }
 
                 if (string.IsNullOrWhiteSpace(key))
                     continue;
 
-                if (!_importedFiles.ContainsKey(key))
-                    continue;
+                processed++;
 
                 if (IsImportedSourceMissing(key, directoryExistsCache))
                 {
                     if (TryRemoveImportedFileRecord(key))
                         pruned++;
                 }
+
+                _importedPruneCursor = key;
+                if (processed >= ImportedFilesPruneBudgetPerScan)
+                {
+                    budgetReached = true;
+                    break;
+                }
             }
 
-            if (_importedPruneCursor >= snapshot.Length)
-            {
-                _importedPruneSnapshot = null;
-                _importedPruneCursor = 0;
-            }
+            // Restart from the beginning when the resumable cursor vanished or the sweep
+            // reached the end of the dictionary.
+            if (!resumed || !budgetReached)
+                _importedPruneCursor = null;
 
             if (pruned > 0)
             {
                 _logger.LogInformation(
-                    "Pruned {Count} stale imported file entries (processed {Processed} of {Total} this round)",
+                    "Pruned {Count} stale imported file entries (processed {Processed} this sweep)",
                     pruned,
-                    processed,
-                    snapshot.Length);
+                    processed);
             }
         }
 
@@ -753,7 +755,10 @@ namespace Locus.Storage
 
         private void TryPruneStaleImportedEntries(FileWatcherConfiguration configuration)
         {
-            if (Volatile.Read(ref _importedFilesCount) < MaxImportedFilesCacheSize)
+            // Only gate starting a new sweep on the cache threshold; an in-progress
+            // cursor sweep must keep running even if pruning drops the count below it.
+            if (Volatile.Read(ref _importedFilesCount) < MaxImportedFilesCacheSize
+                && _importedPruneCursor == null)
                 return;
 
             if (configuration.EnableImportedFilesPruneThrottle)
@@ -789,14 +794,6 @@ namespace Locus.Storage
             Interlocked.Increment(ref _watchersCacheVersion);
             _cachedWatchers = null;
             Interlocked.Exchange(ref _watchersCacheExpiresAtTicks, 0);
-        }
-
-        private void InvalidatePatternMatcherCache(string watcherId)
-        {
-            if (string.IsNullOrWhiteSpace(watcherId))
-                return;
-
-            _patternMatcherCache.TryRemove(watcherId, out _);
         }
 
         private void InvalidateAutoCreateTenantDirectoryCache(string watcherId)
@@ -953,7 +950,7 @@ namespace Locus.Storage
                 {
                     _fileSystem.File.Delete(configPath);
                     InvalidateWatchersCache();
-                    InvalidatePatternMatcherCache(watcherId);
+                    _fileDiscovery.InvalidatePatternCache(watcherId);
                     InvalidateAutoCreateTenantDirectoryCache(watcherId);
                     _logger.LogInformation("Removed file watcher {WatcherId}", watcherId);
                 }
@@ -1160,7 +1157,7 @@ namespace Locus.Storage
             }
 
             // Get all files recursively
-            var files = GetFilesRecursive(
+            var files = _fileDiscovery.GetFiles(
                 configuration.WatcherId,
                 configuration.WatchPath,
                 configuration.FilePatterns,
@@ -1231,7 +1228,7 @@ namespace Locus.Storage
                     }
 
                     // Scan tenant directory recursively
-                    var files = GetFilesRecursive(
+                    var files = _fileDiscovery.GetFiles(
                         configuration.WatcherId,
                         tenantDirectory,
                         configuration.FilePatterns,
@@ -1760,136 +1757,6 @@ namespace Locus.Storage
             result.Errors.Add(error);
         }
 
-        private IEnumerable<string> GetFilesRecursive(
-            string watcherId,
-            string path,
-            List<string> patterns,
-            bool includeSubdirectories)
-        {
-            List<string> normalizedPatterns;
-
-            try
-            {
-                normalizedPatterns = (patterns ?? new List<string> { "*" })
-                    .Where(p => !string.IsNullOrWhiteSpace(p))
-                    .Distinct(StringComparer.OrdinalIgnoreCase)
-                    .ToList();
-
-                if (normalizedPatterns.Count == 0)
-                    normalizedPatterns.Add("*");
-            }
-            catch (Exception ex)
-            {
-                _logger.LogError(ex, "Error scanning directory {Path}", path);
-                return Enumerable.Empty<string>();
-            }
-
-            var searchOption = includeSubdirectories ? SearchOption.AllDirectories : SearchOption.TopDirectoryOnly;
-            if (normalizedPatterns.Count == 1 && normalizedPatterns[0] == "*")
-                return EnumerateFilesSafe(path, searchOption);
-
-            var matcherCacheEntry = GetOrCreatePatternMatcherCacheEntry(
-                ResolvePatternMatcherCacheKey(watcherId, path),
-                normalizedPatterns);
-            return EnumerateMatchingFiles(path, searchOption, matcherCacheEntry.Matchers);
-        }
-
-        private static string ResolvePatternMatcherCacheKey(string watcherId, string path)
-        {
-            if (!string.IsNullOrWhiteSpace(watcherId))
-                return watcherId;
-
-            // ScanNowAsync(configuration) may be called with an ad-hoc configuration that does
-            // not have a persisted WatcherId yet. Use watch path as a stable in-memory cache key.
-            return string.IsNullOrWhiteSpace(path) ? "<anonymous-watcher>" : path;
-        }
-
-        private IEnumerable<string> EnumerateFilesSafe(string path, SearchOption searchOption)
-        {
-            IEnumerator<string>? enumerator;
-            try
-            {
-                enumerator = _fileSystem.Directory.EnumerateFiles(path, "*", searchOption).GetEnumerator();
-            }
-            catch (Exception ex)
-            {
-                _logger.LogError(ex, "Error scanning directory {Path}", path);
-                return Enumerable.Empty<string>();
-            }
-
-            return EnumerateFiles(path, enumerator);
-        }
-
-        private IEnumerable<string> EnumerateMatchingFiles(string path, SearchOption searchOption, Regex[] matchers)
-        {
-            IEnumerator<string>? enumerator;
-            try
-            {
-                enumerator = _fileSystem.Directory.EnumerateFiles(path, "*", searchOption).GetEnumerator();
-            }
-            catch (Exception ex)
-            {
-                _logger.LogError(ex, "Error scanning directory {Path}", path);
-                return Enumerable.Empty<string>();
-            }
-
-            return EnumerateFiles(path, enumerator, matchers);
-        }
-
-        private IEnumerable<string> EnumerateFiles(string path, IEnumerator<string> enumerator, Regex[]? matchers = null)
-        {
-            using (enumerator)
-            {
-                while (true)
-                {
-                    string file;
-                    try
-                    {
-                        if (!enumerator.MoveNext())
-                            yield break;
-
-                        file = enumerator.Current;
-                    }
-                    catch (Exception ex)
-                    {
-                        _logger.LogError(ex, "Error scanning directory {Path}", path);
-                        yield break;
-                    }
-
-                    if (matchers == null)
-                    {
-                        yield return file;
-                        continue;
-                    }
-
-                    var fileName = _fileSystem.Path.GetFileName(file);
-                    if (MatchesAnyPattern(fileName, matchers))
-                        yield return file;
-                }
-            }
-        }
-
-        private static bool MatchesAnyPattern(string fileName, Regex[] matchers)
-        {
-            for (var i = 0; i < matchers.Length; i++)
-            {
-                if (matchers[i].IsMatch(fileName))
-                    return true;
-            }
-
-            return false;
-        }
-
-        private Regex CreateWildcardMatcher(string pattern)
-        {
-            var normalized = string.IsNullOrWhiteSpace(pattern) ? "*" : pattern.Trim();
-            var regexPattern = "^" + Regex.Escape(normalized)
-                .Replace("\\*", ".*")
-                .Replace("\\?", ".") + "$";
-
-            return new Regex(regexPattern, _patternRegexOptions);
-        }
-
         private bool TryAcquireImportSlot(string filePath, string fingerprint)
         {
             while (true)
@@ -2172,28 +2039,6 @@ namespace Locus.Storage
                 : timestampUtc.ToUniversalTime();
         }
 
-        private PatternMatcherCacheEntry GetOrCreatePatternMatcherCacheEntry(
-            string watcherId,
-            List<string> normalizedPatterns)
-        {
-            var fingerprint = string.Join(
-                "\u001F",
-                normalizedPatterns.Select(p => p.Trim().ToUpperInvariant()));
-
-            if (_patternMatcherCache.TryGetValue(watcherId, out var existing)
-                && string.Equals(existing.PatternFingerprint, fingerprint, StringComparison.Ordinal))
-            {
-                return existing;
-            }
-
-            var matchers = normalizedPatterns
-                .Select(CreateWildcardMatcher)
-                .ToArray();
-            var created = new PatternMatcherCacheEntry(fingerprint, matchers);
-            _patternMatcherCache[watcherId] = created;
-            return created;
-        }
-
         private async Task<bool> TryProcessPendingPostImportActionAsync(
             FileWatcherConfiguration configuration,
             string filePath,
@@ -2455,7 +2300,7 @@ namespace Locus.Storage
             }
 
             InvalidateWatchersCache();
-            InvalidatePatternMatcherCache(configuration.WatcherId);
+            _fileDiscovery.InvalidatePatternCache(configuration.WatcherId);
             InvalidateAutoCreateTenantDirectoryCache(configuration.WatcherId);
         }
 
@@ -2485,19 +2330,6 @@ namespace Locus.Storage
             public string[] TenantIds { get; }
 
             public DateTime ExpiresAtUtc { get; }
-        }
-
-        private readonly struct PatternMatcherCacheEntry
-        {
-            public PatternMatcherCacheEntry(string patternFingerprint, Regex[] matchers)
-            {
-                PatternFingerprint = patternFingerprint;
-                Matchers = matchers;
-            }
-
-            public string PatternFingerprint { get; }
-
-            public Regex[] Matchers { get; }
         }
 
         private readonly struct ImportedHistoryOperation

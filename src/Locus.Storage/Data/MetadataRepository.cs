@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Data.Common;
 using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using System.IO;
@@ -56,7 +57,7 @@ namespace Locus.Storage.Data
     ///
     /// Thread-safe for concurrent access.
     /// </summary>
-    public class MetadataRepository : IDisposable, IQueueProjectionWritePathDiagnostics
+    public partial class MetadataRepository : IDisposable, IQueueProjectionWritePathDiagnostics
     {
         private readonly IFileSystem _fileSystem;
         private readonly ILogger<MetadataRepository> _logger;
@@ -85,6 +86,7 @@ namespace Locus.Storage.Data
         private readonly ConcurrentDictionary<string, object> _cacheMutationLocks = new();
         private readonly ConcurrentDictionary<string, bool> _hydratedTenants = new();
         private readonly ConcurrentDictionary<string, HashSet<string>> _startupMutatedKeys = new();
+        private readonly ConcurrentDictionary<string, MetadataStringPool> _metadataStringPools = new(StringComparer.Ordinal);
 
         // Per-tenant locks for concurrent file allocation.
         // NOTE: Locks are intentionally retained for the lifetime of the repository even if a
@@ -125,16 +127,19 @@ namespace Locus.Storage.Data
         private long _statusIndexStaleSkips;
 
         // --- Write-Behind: async SQLite persistence (netstandard2.0 compatible) ---
-        // Memory is always updated first. SQLite writes are decoupled via this queue.
-        // If SQLite is unavailable, writes buffer in memory and are retried by the background loop.
-        // On crash, in-flight writes are lost -- physical files stay on disk as orphans and are
-        // recovered by the cleanup service on next startup.
-        private readonly Channel<PersistenceOperation> _persistenceChannel;
-        private readonly ChannelWriter<PersistenceOperation> _persistenceWriter;
-        private readonly ChannelReader<PersistenceOperation> _persistenceReader;
+        // Memory is always updated first. SQLite writes are decoupled via per-tenant pending
+        // queues so draining/flushing one tenant never scans or requeues another tenant's work.
+        // A bounded wake channel only carries notifications; it never carries operations.
+        private readonly ConcurrentDictionary<string, TenantPersistenceQueue> _persistenceTenants;
+        private readonly ConcurrentQueue<TenantPersistenceQueue> _persistenceRotation;
+        private readonly Channel<byte> _persistenceWakeChannel;
+        private readonly ChannelWriter<byte> _persistenceWakeWriter;
+        private readonly ChannelReader<byte> _persistenceWakeReader;
+        private readonly object _persistenceCapacityLock = new();
+        private TaskCompletionSource<bool> _persistenceCapacitySignal =
+            new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly Task _persistenceTask;
         private readonly CancellationTokenSource _persistenceCts;
-        private readonly object _persistenceDrainLock;
         private readonly bool _enableBackgroundPersistence;
         private readonly int _maxPersistenceQueueSize;
         private readonly int _maxDrainBatchSize;
@@ -157,19 +162,47 @@ namespace Locus.Storage.Data
         private long _observedProjectionStatusIndexTicks;
         private long _observedProjectionPersistenceEnqueueCount;
         private long _observedProjectionPersistenceEnqueueTicks;
-        private readonly ConcurrentDictionary<string, PersistenceOperation> _coalescedPersistenceOps;
         private int _coalescedLogCounter;
         private int _persistenceChannelDepth;
         private int _persistenceChannelPeakDepth;
         private int _coalescedDepth;
+        private int _persistenceRotationCount;
         private long _persistenceOperationSequence;
         private readonly object _persistenceOrderLock = new();
         private readonly Dictionary<(string TenantId, string FileKey), PersistenceOrderState> _persistenceOrder = new();
+        // Committed sequence watermarks are retained after outstanding tracking is released so a
+        // late/replayed older operation can never overwrite a newer committed state. Bounded so
+        // long-running high-cardinality workloads do not grow this map without limit.
+        private readonly Dictionary<string, long> _persistenceCommittedWatermarks = new(StringComparer.Ordinal);
+        private readonly Queue<string> _persistenceCommittedWatermarkOrder = new();
+        private readonly int _persistenceWatermarkRetentionLimit;
 
         private sealed class PersistenceOrderState
         {
             public readonly HashSet<long> Outstanding = new();
             public long CommittedSequence;
+        }
+
+        private sealed class TenantPersistenceQueue
+        {
+            public TenantPersistenceQueue(string tenantId)
+            {
+                TenantId = tenantId;
+            }
+
+            public readonly string TenantId;
+            public readonly object QueueLock = new object();
+            public readonly object CommitLock = new object();
+            public readonly Queue<PersistenceOperation> Queued = new Queue<PersistenceOperation>();
+            public readonly Dictionary<string, PersistenceOperation> Coalesced =
+                new Dictionary<string, PersistenceOperation>(StringComparer.Ordinal);
+            public int InRotation;
+        }
+
+        private sealed class TenantPersistenceBatch
+        {
+            public readonly List<PersistenceOperation> Operations = new List<PersistenceOperation>();
+            public readonly HashSet<long> ReservedCoalescedSequences = new HashSet<long>();
         }
 
         private volatile bool _disposed;
@@ -508,24 +541,27 @@ namespace Locus.Storage.Data
             _pendingGenerations = new ConcurrentDictionary<string, ConcurrentDictionary<string, long>>();
             _prefetchedPendingByTenant = new ConcurrentDictionary<string, ConcurrentQueue<FileMetadata>>();
             _pendingFileCounts = new ConcurrentDictionary<string, int>();
-            _persistenceDrainLock = new object();
             _processingByStartTime = new ConcurrentDictionary<string, StatusTimestampIndex>();
             _processingByStartTimeLocks = new ConcurrentDictionary<string, object>();
             _delayedQueues = new ConcurrentDictionary<string, DelayedQueue>();
             _delayedQueueLocks = new ConcurrentDictionary<string, object>();
+            _persistenceWatermarkRetentionLimit = Math.Max(
+                1024,
+                Math.Min(_maxPersistenceQueueSize * 2, 200_000));
 
-            // Write-behind channel (fields initialized here, task started LAST)
-            _persistenceChannel = Channel.CreateBounded<PersistenceOperation>(new BoundedChannelOptions(_maxPersistenceQueueSize)
+            // Write-behind per-tenant queues (fields initialized here, task started LAST)
+            _persistenceTenants = new ConcurrentDictionary<string, TenantPersistenceQueue>(StringComparer.Ordinal);
+            _persistenceRotation = new ConcurrentQueue<TenantPersistenceQueue>();
+            _persistenceWakeChannel = Channel.CreateBounded<byte>(new BoundedChannelOptions(1)
             {
                 SingleReader = true,
                 SingleWriter = false,
-                FullMode = BoundedChannelFullMode.Wait,
+                FullMode = BoundedChannelFullMode.DropWrite,
                 AllowSynchronousContinuations = false
             });
-            _persistenceWriter = _persistenceChannel.Writer;
-            _persistenceReader = _persistenceChannel.Reader;
+            _persistenceWakeWriter = _persistenceWakeChannel.Writer;
+            _persistenceWakeReader = _persistenceWakeChannel.Reader;
             _persistenceCts = new CancellationTokenSource();
-            _coalescedPersistenceOps = new ConcurrentDictionary<string, PersistenceOperation>(StringComparer.Ordinal);
 
             // Ensure metadata directory exists before starting the background task,
             // so that if CreateDirectory throws, the task is never started and cannot be orphaned.
@@ -846,17 +882,23 @@ CREATE INDEX IF NOT EXISTS idx_files_tenant_created_at_file_key ON files(tenant_
             ref int pendingCount,
             ref int batchCount)
         {
-            var orderClause = orderByCreatedAt ? "ORDER BY created_at ASC" : string.Empty;
-            var sql = $"SELECT * FROM files WHERE status = @status {orderClause}";
+            // Filter by tenant_id + status and reuse idx_files_tenant_status_created_at
+            // (tenant_id, status, created_at, file_key) for both the lookup and FIFO ordering.
+            var orderClause = orderByCreatedAt ? "ORDER BY created_at ASC, file_key ASC" : string.Empty;
+            var sql = $"SELECT * FROM files WHERE tenant_id = @tenantId AND status = @status {orderClause}";
+            var stringPool = GetStartupStringPool(tenantId);
 
             var loaded = 0;
             var batch = new List<FileMetadata>(_startupLoadBatchSize);
 
             // Stream rows via Dapper buffered=false to avoid loading all rows into one list.
-            var rows = conn.Query<FileMetadataRow>(sql, new { status = (int)status }, buffered: false);
+            var rows = conn.Query<FileMetadataRow>(
+                sql,
+                new { tenantId, status = (int)status },
+                buffered: false);
             foreach (var row in rows)
             {
-                batch.Add(row.ToFileMetadata());
+                batch.Add(row.ToFileMetadata(stringPool));
                 if (batch.Count < _startupLoadBatchSize)
                     continue;
 
@@ -872,6 +914,16 @@ CREATE INDEX IF NOT EXISTS idx_files_tenant_created_at_file_key ON files(tenant_
             }
 
             return loaded;
+        }
+
+        private MetadataStringPool GetStartupStringPool(string tenantId)
+        {
+            return _metadataStringPools.GetOrAdd(tenantId, tid =>
+            {
+                var pool = new MetadataStringPool();
+                pool.Intern(tid);
+                return pool;
+            });
         }
 
         private static void EnsureColumnExists(
@@ -909,34 +961,49 @@ CREATE INDEX IF NOT EXISTS idx_files_tenant_created_at_file_key ON files(tenant_
             ref int pendingCount)
         {
             var admitted = 0;
+            var pendingAdded = 0;
             lock (GetCacheMutationLock(tenantId))
             {
+                _startupMutatedKeys.TryGetValue(tenantId, out var mutated);
+                var tenantPathIndex = _physicalPathIndex.GetOrAdd(
+                    tenantId,
+                    _ => new ConcurrentDictionary<string, string>(_pathComparer));
+                ConcurrentDictionary<string, long>? generations = null;
+
                 foreach (var file in batch)
                 {
-                    if ((_startupMutatedKeys.TryGetValue(tenantId, out var mutated) && mutated.Contains(file.FileKey))
+                    if ((mutated != null && mutated.Contains(file.FileKey))
                         || !cache.TryAdd(file.FileKey, file))
                         continue;
 
                     admitted++;
                     _fileKeyTenantIndex[file.FileKey] = tenantId;
-                    IndexPhysicalPathCandidate(tenantId, file.FileKey, previous: null, file);
+                    var normalizedPath = NormalizePhysicalPath(file.PhysicalPath);
+                    if (normalizedPath != null)
+                        tenantPathIndex[normalizedPath] = file.FileKey;
                     IndexStatusCandidate(null, file);
 
                     if (file.Status != FileProcessingStatus.Pending)
                         continue;
 
-                    var generation = GetOrCreatePendingGeneration(tenantId, file.FileKey);
+                    generations ??= _pendingGenerations.GetOrAdd(
+                        tenantId,
+                        _ => new ConcurrentDictionary<string, long>(StringComparer.Ordinal));
+                    var generation = generations.GetOrAdd(file.FileKey, 1);
                     var entry = new PendingQueueEntry(file.FileKey, generation);
                     if (file.AvailableForProcessingAt.HasValue && file.AvailableForProcessingAt.Value > nowUtc)
                         EnqueueDelayed(tenantId, entry, file.AvailableForProcessingAt.Value);
                     else
                         pendingQueue.Enqueue(entry);
 
-                    pendingCount++;
-                    _pendingFileCounts.AddOrUpdate(tenantId, 1, (_, count) => count + 1);
+                    pendingAdded++;
                 }
+
+                if (pendingAdded > 0)
+                    _pendingFileCounts.AddOrUpdate(tenantId, pendingAdded, (_, count) => count + pendingAdded);
             }
 
+            pendingCount += pendingAdded;
             return admitted;
         }
 
@@ -977,7 +1044,7 @@ CREATE INDEX IF NOT EXISTS idx_files_tenant_created_at_file_key ON files(tenant_
         /// For maintenance operations (database rebuild) that require immediate SQLite persistence,
         /// use <see cref="AddOrUpdateDirectAsync"/> instead.
         /// </remarks>
-        public Task AddOrUpdateAsync(FileMetadata metadata, CancellationToken ct = default)
+        public async Task AddOrUpdateAsync(FileMetadata metadata, CancellationToken ct = default)
         {
             if (_disposed)
                 throw new ObjectDisposedException(nameof(MetadataRepository));
@@ -989,10 +1056,14 @@ CREATE INDEX IF NOT EXISTS idx_files_tenant_created_at_file_key ON files(tenant_
                 ref _observedProjectionValidationTicks,
                 Stopwatch.GetTimestamp() - validationStarted);
 
+            await WaitForPersistenceAdmissionAsync(metadata.TenantId, metadata.FileKey, ct).ConfigureAwait(false);
+            ct.ThrowIfCancellationRequested();
+
             // 1. Update hot in-memory state FIRST -- always succeeds, immediately visible to schedulers.
             PersistenceOperation persistenceOperation;
             lock (GetCacheMutationLock(metadata.TenantId))
             {
+                ct.ThrowIfCancellationRequested();
                 UpdateCacheAndIndices(metadata, observeProjectionWritePath: true);
                 persistenceOperation = CreatePersistenceUpsert(metadata);
             }
@@ -1004,7 +1075,7 @@ CREATE INDEX IF NOT EXISTS idx_files_tenant_created_at_file_key ON files(tenant_
             // in memory, so enqueue them through the same ordered path and drain immediately
             // so DB-backed cleanup and management queries can observe the latest state.
             var persistenceEnqueueStarted = Stopwatch.GetTimestamp();
-            EnqueuePersistence(persistenceOperation);
+            await EnqueuePersistenceAsync(persistenceOperation).ConfigureAwait(false);
             if (!IsHotCachedStatus(metadata.Status) && _enableBackgroundPersistence)
             {
                 // Cold statuses must be visible to SQLite-backed cleanup and management queries
@@ -1017,8 +1088,6 @@ CREATE INDEX IF NOT EXISTS idx_files_tenant_created_at_file_key ON files(tenant_
                 ref _observedProjectionPersistenceEnqueueTicks,
                 Stopwatch.GetTimestamp() - persistenceEnqueueStarted);
             Interlocked.Increment(ref _observedProjectionWriteCount);
-
-            return Task.CompletedTask;
         }
 
         /// <summary>
@@ -1252,7 +1321,7 @@ CREATE INDEX IF NOT EXISTS idx_files_tenant_created_at_file_key ON files(tenant_
         /// Removes file metadata by file key.
         /// Used when file processing is completed successfully.
         /// </summary>
-        public Task<bool> RemoveAsync(string tenantId, string fileKey, CancellationToken ct = default)
+        public async Task<bool> RemoveAsync(string tenantId, string fileKey, CancellationToken ct = default)
         {
             if (_disposed)
                 throw new ObjectDisposedException(nameof(MetadataRepository));
@@ -1263,11 +1332,15 @@ CREATE INDEX IF NOT EXISTS idx_files_tenant_created_at_file_key ON files(tenant_
             if (string.IsNullOrWhiteSpace(fileKey))
                 throw new ArgumentException("FileKey cannot be empty", nameof(fileKey));
 
+            await WaitForPersistenceAdmissionAsync(tenantId, fileKey, ct).ConfigureAwait(false);
             ct.ThrowIfCancellationRequested();
+            PersistenceOperation? deleteOperation = null;
+            bool removed;
             lock (GetDatabaseLock(tenantId))
             lock (GetCacheMutationLock(tenantId))
             {
-                var removed = TryRemoveFromCacheAndIndices(tenantId, fileKey, out var removedMetadata);
+                ct.ThrowIfCancellationRequested();
+                removed = TryRemoveFromCacheAndIndices(tenantId, fileKey, out _);
 
                 if (removed)
                 {
@@ -1276,9 +1349,7 @@ CREATE INDEX IF NOT EXISTS idx_files_tenant_created_at_file_key ON files(tenant_
                     // dequeue-and-validate loop in GetNextPendingFileAsync.
 
                     // Queue SQLite deletion -- caller is not blocked by disk I/O
-                    EnqueuePersistence(CreatePersistenceDelete(tenantId, fileKey));
-
-                    _logger.LogDebug("Removed metadata for file: {FileKey}, Tenant: {TenantId}", fileKey, tenantId);
+                    deleteOperation = CreatePersistenceDelete(tenantId, fileKey);
                 }
                 else if (TryDeleteFromDatabase(tenantId, fileKey))
                 {
@@ -1287,9 +1358,15 @@ CREATE INDEX IF NOT EXISTS idx_files_tenant_created_at_file_key ON files(tenant_
                     InvalidatePendingGeneration(tenantId, fileKey);
                     _logger.LogDebug("Removed cold metadata for file: {FileKey}, Tenant: {TenantId}", fileKey, tenantId);
                 }
-
-                return Task.FromResult(removed);
             }
+
+            if (deleteOperation.HasValue)
+            {
+                await EnqueuePersistenceAsync(deleteOperation.Value).ConfigureAwait(false);
+                _logger.LogDebug("Removed metadata for file: {FileKey}, Tenant: {TenantId}", fileKey, tenantId);
+            }
+
+            return removed;
         }
 
         /// <summary>
@@ -1306,6 +1383,7 @@ CREATE INDEX IF NOT EXISTS idx_files_tenant_created_at_file_key ON files(tenant_
             if (string.IsNullOrWhiteSpace(fileKey))
                 throw new ArgumentException("FileKey cannot be empty", nameof(fileKey));
 
+            ct.ThrowIfCancellationRequested();
             lock (GetDatabaseLock(tenantId))
             lock (GetCacheMutationLock(tenantId))
             {
@@ -1738,8 +1816,11 @@ WHERE tenant_id = @tenant_id
 
             var tenantLock = _tenantLocks.GetOrAdd(tenantId, _ => new SemaphoreSlim(1, 1));
             await tenantLock.WaitAsync(ct).ConfigureAwait(false);
+            PersistenceOperation? persistenceOperation = null;
+            var updated = false;
             try
             {
+                ct.ThrowIfCancellationRequested();
                 lock (GetDatabaseLock(tenantId))
                 lock (GetCacheMutationLock(tenantId))
                 {
@@ -1754,26 +1835,31 @@ WHERE tenant_id = @tenant_id
                         return false;
                     }
 
-                    var updated = current.Clone();
-                    updated.Status = FileProcessingStatus.Pending;
-                    updated.ProcessingStartTime = null;
-                    updated.AvailableForProcessingAt = availableForProcessingAtUtc;
-                    QueueProjectionMetadataState.MarkReleasedLease(updated, expectedProcessingStartTimeUtc);
+                    var updatedMetadata = current.Clone();
+                    updatedMetadata.Status = FileProcessingStatus.Pending;
+                    updatedMetadata.ProcessingStartTime = null;
+                    updatedMetadata.AvailableForProcessingAt = availableForProcessingAtUtc;
+                    QueueProjectionMetadataState.MarkReleasedLease(updatedMetadata, expectedProcessingStartTimeUtc);
 
-                    if (!cache.TryUpdate(fileKey, updated, current))
+                    if (!cache.TryUpdate(fileKey, updatedMetadata, current))
                         return false;
 
                     _pendingFileCounts.AddOrUpdate(tenantId, 1, (_, c) => c + 1);
-                    IndexStatusCandidate(current, updated);
-                    EnqueuePersistence(CreatePersistenceUpsert(updated));
-                    EnqueuePendingCandidate(updated, refreshGeneration: false);
-                    return true;
+                    IndexStatusCandidate(current, updatedMetadata);
+                    persistenceOperation = CreatePersistenceUpsert(updatedMetadata);
+                    EnqueuePendingCandidate(updatedMetadata, refreshGeneration: false);
+                    updated = true;
                 }
             }
             finally
             {
                 tenantLock.Release();
             }
+
+            if (updated && persistenceOperation.HasValue)
+                await EnqueuePersistenceAsync(persistenceOperation.Value).ConfigureAwait(false);
+
+            return updated;
         }
 
         /// <summary>
@@ -1794,8 +1880,11 @@ WHERE tenant_id = @tenant_id
 
             var tenantLock = _tenantLocks.GetOrAdd(tenantId, _ => new SemaphoreSlim(1, 1));
             await tenantLock.WaitAsync(ct).ConfigureAwait(false);
+            PersistenceOperation? persistenceOperation = null;
+            bool removed;
             try
             {
+                ct.ThrowIfCancellationRequested();
                 lock (GetDatabaseLock(tenantId))
                 lock (GetCacheMutationLock(tenantId))
                 {
@@ -1810,7 +1899,7 @@ WHERE tenant_id = @tenant_id
                         return false;
                     }
 
-                    var removed = ((ICollection<KeyValuePair<string, FileMetadata>>)cache)
+                    removed = ((ICollection<KeyValuePair<string, FileMetadata>>)cache)
                         .Remove(new KeyValuePair<string, FileMetadata>(fileKey, current));
                     if (!removed)
                         return false;
@@ -1821,15 +1910,17 @@ WHERE tenant_id = @tenant_id
                     // PermanentlyFailed files are never in the Pending queue, so _pendingFileCounts
                     // does not need adjustment here. The guard is intentionally omitted.
                     InvalidatePendingGeneration(tenantId, fileKey);
-                    EnqueuePersistence(CreatePersistenceDelete(tenantId, fileKey));
-                    _logger.LogDebug("Conditionally removed permanently failed metadata for file: {FileKey}, Tenant: {TenantId}", fileKey, tenantId);
-                    return true;
+                    persistenceOperation = CreatePersistenceDelete(tenantId, fileKey);
                 }
             }
             finally
             {
                 tenantLock.Release();
             }
+
+            await EnqueuePersistenceAsync(persistenceOperation!.Value).ConfigureAwait(false);
+            _logger.LogDebug("Conditionally removed permanently failed metadata for file: {FileKey}, Tenant: {TenantId}", fileKey, tenantId);
+            return removed;
         }
 
         /// <summary>
@@ -1854,6 +1945,7 @@ WHERE tenant_id = @tenant_id
             await tenantLock.WaitAsync(ct).ConfigureAwait(false);
             try
             {
+                ct.ThrowIfCancellationRequested();
                 lock (GetDatabaseLock(tenantId))
                 lock (GetCacheMutationLock(tenantId))
                 {
@@ -1924,6 +2016,7 @@ WHERE tenant_id = @tenant_id
             await tenantLock.WaitAsync(ct).ConfigureAwait(false);
             try
             {
+                ct.ThrowIfCancellationRequested();
                 lock (GetDatabaseLock(tenantId))
                 lock (GetCacheMutationLock(tenantId))
                 {
@@ -1993,6 +2086,7 @@ WHERE tenant_id = @tenant_id
             await tenantLock.WaitAsync(ct).ConfigureAwait(false);
             try
             {
+                ct.ThrowIfCancellationRequested();
                 lock (GetDatabaseLock(tenantId))
                 lock (GetCacheMutationLock(tenantId))
                 {
@@ -2068,8 +2162,11 @@ WHERE tenant_id = @tenant_id
 
             var tenantLock = _tenantLocks.GetOrAdd(tenantId, _ => new SemaphoreSlim(1, 1));
             await tenantLock.WaitAsync(ct).ConfigureAwait(false);
+            PersistenceOperation? persistenceOperation = null;
+            bool removed;
             try
             {
+                ct.ThrowIfCancellationRequested();
                 lock (GetDatabaseLock(tenantId))
                 lock (GetCacheMutationLock(tenantId))
                 {
@@ -2097,7 +2194,7 @@ WHERE tenant_id = @tenant_id
                         return false;
                     }
 
-                    var removed = ((ICollection<KeyValuePair<string, FileMetadata>>)cache)
+                    removed = ((ICollection<KeyValuePair<string, FileMetadata>>)cache)
                         .Remove(new KeyValuePair<string, FileMetadata>(fileKey, current));
                     if (!removed)
                         return false;
@@ -2105,15 +2202,17 @@ WHERE tenant_id = @tenant_id
                     _fileKeyTenantIndex.TryRemove(fileKey, out _);
                     RemovePhysicalPathCandidate(tenantId, fileKey, current.PhysicalPath);
                     InvalidatePendingGeneration(tenantId, fileKey);
-                    EnqueuePersistence(CreatePersistenceDelete(tenantId, fileKey));
-                    _logger.LogDebug("Conditionally removed completed metadata for file: {FileKey}, Tenant: {TenantId}", fileKey, tenantId);
-                    return true;
+                    persistenceOperation = CreatePersistenceDelete(tenantId, fileKey);
                 }
             }
             finally
             {
                 tenantLock.Release();
             }
+
+            await EnqueuePersistenceAsync(persistenceOperation!.Value).ConfigureAwait(false);
+            _logger.LogDebug("Conditionally removed completed metadata for file: {FileKey}, Tenant: {TenantId}", fileKey, tenantId);
+            return removed;
         }
 
         private bool TryDeleteCompletedFromDatabase(
@@ -2325,6 +2424,7 @@ WHERE tenant_id = @tenant_id
             await tenantLock.WaitAsync(ct).ConfigureAwait(false);
             try
             {
+                ct.ThrowIfCancellationRequested();
                 lock (GetDatabaseLock(tenantId))
                 lock (GetCacheMutationLock(tenantId))
                 {
@@ -2393,8 +2493,11 @@ WHERE tenant_id = @tenant_id
 
             var tenantLock = _tenantLocks.GetOrAdd(tenantId, _ => new SemaphoreSlim(1, 1));
             await tenantLock.WaitAsync(ct).ConfigureAwait(false);
+            PersistenceOperation? persistenceOperation = null;
+            FileMetadata? result = null;
             try
             {
+                ct.ThrowIfCancellationRequested();
                 lock (GetDatabaseLock(tenantId))
                 lock (GetCacheMutationLock(tenantId))
                 {
@@ -2423,17 +2526,22 @@ WHERE tenant_id = @tenant_id
                     }
 
                     IndexStatusCandidate(current, updated);
-                    EnqueuePersistence(CreatePersistenceUpsert(updated));
+                    persistenceOperation = CreatePersistenceUpsert(updated);
+                    result = updated.Clone();
                     _logger.LogDebug(
                         "Conditionally updated processing metadata for file: {FileKey}, Tenant: {TenantId}, LeaseStart: {LeaseStart}, NewStatus: {Status}",
                         fileKey, tenantId, expectedProcessingStartTimeUtc, updated.Status);
-                    return updated.Clone();
                 }
             }
             finally
             {
                 tenantLock.Release();
             }
+
+            if (persistenceOperation.HasValue)
+                await EnqueuePersistenceAsync(persistenceOperation.Value).ConfigureAwait(false);
+
+            return result;
         }
 
         /// <summary>
@@ -2454,8 +2562,11 @@ WHERE tenant_id = @tenant_id
 
             var tenantLock = _tenantLocks.GetOrAdd(tenantId, _ => new SemaphoreSlim(1, 1));
             await tenantLock.WaitAsync(ct).ConfigureAwait(false);
+            PersistenceOperation? persistenceOperation = null;
+            FileMetadata? result = null;
             try
             {
+                ct.ThrowIfCancellationRequested();
                 lock (GetDatabaseLock(tenantId))
                 lock (GetCacheMutationLock(tenantId))
                 {
@@ -2486,17 +2597,22 @@ WHERE tenant_id = @tenant_id
                     _pendingFileCounts.AddOrUpdate(tenantId, 0, (_, c) => Math.Max(0, c - 1));
                     InvalidatePendingGeneration(tenantId, fileKey);
                     IndexStatusCandidate(current, updated);
-                    EnqueuePersistence(CreatePersistenceUpsert(updated));
+                    persistenceOperation = CreatePersistenceUpsert(updated);
+                    result = updated.Clone();
                     _logger.LogDebug(
                         "Conditionally marked pending metadata as processing for file: {FileKey}, Tenant: {TenantId}, LeaseStart: {LeaseStart}",
                         fileKey, tenantId, processingStartTimeUtc);
-                    return updated.Clone();
                 }
             }
             finally
             {
                 tenantLock.Release();
             }
+
+            if (persistenceOperation.HasValue)
+                await EnqueuePersistenceAsync(persistenceOperation.Value).ConfigureAwait(false);
+
+            return result;
         }
 
         /// <summary>
@@ -2517,8 +2633,11 @@ WHERE tenant_id = @tenant_id
 
             var tenantLock = _tenantLocks.GetOrAdd(tenantId, _ => new SemaphoreSlim(1, 1));
             await tenantLock.WaitAsync(ct).ConfigureAwait(false);
+            PersistenceOperation? persistenceOperation = null;
+            FileMetadata? result = null;
             try
             {
+                ct.ThrowIfCancellationRequested();
                 lock (GetDatabaseLock(tenantId))
                 lock (GetCacheMutationLock(tenantId))
                 {
@@ -2531,7 +2650,10 @@ WHERE tenant_id = @tenant_id
                         return null;
 
                     if (current.Status == FileProcessingStatus.Processing)
-                        return current.Clone();
+                    {
+                        result = current.Clone();
+                        return result;
+                    }
 
                     var updated = current.Clone();
                     updated.Status = FileProcessingStatus.Pending;
@@ -2559,23 +2681,36 @@ WHERE tenant_id = @tenant_id
                         IndexStatusCandidate(current, updated);
                     }
 
-                    EnqueuePersistence(CreatePersistenceUpsert(updated));
+                    persistenceOperation = CreatePersistenceUpsert(updated);
+                    result = updated.Clone();
                     _logger.LogDebug(
                         "Conditionally reset file metadata to pending for file: {FileKey}, Tenant: {TenantId}, PreviousStatus: {PreviousStatus}",
                         fileKey, tenantId, current.Status);
-                    return updated.Clone();
                 }
             }
             finally
             {
                 tenantLock.Release();
             }
+
+            if (persistenceOperation.HasValue)
+                await EnqueuePersistenceAsync(persistenceOperation.Value).ConfigureAwait(false);
+
+            return result;
         }
 
         /// <summary>
         /// Gets all file metadata for a specific tenant.
         /// </summary>
         public Task<IEnumerable<FileMetadata>> GetByTenantAsync(string tenantId, CancellationToken ct = default)
+        {
+            return Task.FromResult<IEnumerable<FileMetadata>>(CaptureTenantSnapshot(tenantId, ct));
+        }
+
+        /// <summary>
+        /// Synchronously captures a detached, sorted snapshot of all file metadata for a tenant.
+        /// </summary>
+        internal List<FileMetadata> CaptureTenantSnapshot(string tenantId, CancellationToken ct = default)
         {
             if (string.IsNullOrWhiteSpace(tenantId))
                 throw new ArgumentException("TenantId cannot be empty", nameof(tenantId));
@@ -2585,36 +2720,44 @@ WHERE tenant_id = @tenant_id
             // The listing merges SQLite rows with the hot overlay, so pending write-behind rows for
             // this tenant must be flushed first (same contract as the paged overload). Done before
             // the database lock to keep the drain/database lock order.
-            if (_enableBackgroundPersistence)
-                DrainPersistenceQueueForTenant(tenantId);
+            if (_enableBackgroundPersistence && !DrainPersistenceQueueForTenant(tenantId))
+                throw new InvalidOperationException(
+                    $"Failed to drain pending metadata persistence for tenant '{tenantId}' before taking a snapshot.");
 
             lock (GetDatabaseLock(tenantId))
+            lock (GetCacheMutationLock(tenantId))
             {
                 var conn = GetDatabase(tenantId);
+                var cache = _activeFiles.TryGetValue(tenantId, out var hotCache) ? hotCache : null;
+                // Stream the unpaged read under the tenant lock; the final in-memory ordering
+                // below is authoritative, so an SQL ORDER BY would only add a redundant sort.
                 var rows = conn.Query<FileMetadataRow>(
                     @"SELECT * FROM files
-                      WHERE tenant_id = @tenantId
-                      ORDER BY created_at ASC, file_key ASC;",
+                      WHERE tenant_id = @tenantId;",
                     new { tenantId },
-                    buffered: true);
+                    buffered: false);
                 var byFileKey = new Dictionary<string, FileMetadata>(StringComparer.Ordinal);
                 foreach (var row in rows)
                 {
+                    // A hot entry always overrides the persisted row; avoid materializing the
+                    // row DTO/metadata only to immediately replace it with the hot clone.
+                    if (cache != null && cache.ContainsKey(row.file_key))
+                        continue;
+
                     var metadata = row.ToFileMetadata();
                     byFileKey[metadata.FileKey] = metadata;
                 }
 
-                if (_activeFiles.TryGetValue(tenantId, out var cache))
+                if (cache != null)
                 {
                     foreach (var hotMetadata in cache.Values)
                         byFileKey[hotMetadata.FileKey] = hotMetadata.Clone();
                 }
 
-                var results = byFileKey.Values
+                return byFileKey.Values
                     .OrderBy(metadata => metadata.CreatedAt)
                     .ThenBy(metadata => metadata.FileKey, StringComparer.Ordinal)
                     .ToList();
-                return Task.FromResult<IEnumerable<FileMetadata>>(results);
             }
         }
 
@@ -2661,13 +2804,10 @@ WHERE tenant_id = @tenant_id
                 var results = new List<FileMetadata>(rows.Count);
                 foreach (var row in rows)
                 {
-                    var metadata = row.ToFileMetadata();
-                    if (cache != null && cache.TryGetValue(metadata.FileKey, out var hotMetadata))
-                        metadata = hotMetadata.Clone();
-                    else
-                        metadata = metadata.Clone();
-
-                    results.Add(metadata);
+                    // Fresh row conversions are already detached; only hot entries need cloning.
+                    results.Add(cache != null && cache.TryGetValue(row.file_key, out var hotMetadata)
+                        ? hotMetadata.Clone()
+                        : row.ToFileMetadata());
                 }
 
                 return Task.FromResult<IReadOnlyList<FileMetadata>>(results);
@@ -2739,13 +2879,9 @@ WHERE tenant_id = @tenant_id
                 var results = new List<FileMetadata>(rows.Count);
                 foreach (var row in rows)
                 {
-                    var metadata = row.ToFileMetadata();
-                    if (cache != null && cache.TryGetValue(metadata.FileKey, out var hotMetadata))
-                        metadata = hotMetadata.Clone();
-                    else
-                        metadata = metadata.Clone();
-
-                    results.Add(metadata);
+                    results.Add(cache != null && cache.TryGetValue(row.file_key, out var hotMetadata)
+                        ? hotMetadata.Clone()
+                        : row.ToFileMetadata());
                 }
 
                 var last = rows[rows.Count - 1];
@@ -2764,9 +2900,59 @@ WHERE tenant_id = @tenant_id
             if (string.IsNullOrWhiteSpace(tenantId))
                 throw new ArgumentException("TenantId cannot be empty", nameof(tenantId));
 
-            // ToArray() materialises a point-in-time reference array so concurrent RemoveAsync
-            // calls during iteration do not disturb the enumeration.
-            return GetCache(tenantId).Values.ToArray();
+            if (_enableBackgroundPersistence)
+            {
+                // Wait for any in-flight persistence for this tenant and flush its queued writes
+                // before taking the snapshot, so hot + cold rows describe one coherent state.
+                if (_persistenceTenants.TryGetValue(tenantId, out var state))
+                {
+                    lock (state.CommitLock)
+                    {
+                        DrainTenantPersistenceLocked(state);
+                        return CaptureTenantMetadataSnapshotLocked(tenantId);
+                    }
+                }
+            }
+
+            return CaptureTenantMetadataSnapshotLocked(tenantId);
+        }
+
+        private FileMetadata[] CaptureTenantMetadataSnapshotLocked(string tenantId)
+        {
+            lock (GetDatabaseLock(tenantId))
+            lock (GetCacheMutationLock(tenantId))
+            {
+                var conn = GetDatabase(tenantId);
+                var cache = _activeFiles.TryGetValue(tenantId, out var hotCache) ? hotCache : null;
+                var rows = conn.Query<FileMetadataRow>(
+                    @"SELECT * FROM files
+                      WHERE tenant_id = @tenantId
+                      ORDER BY created_at ASC, file_key ASC;",
+                    new { tenantId },
+                    buffered: true);
+
+                var byFileKey = new Dictionary<string, FileMetadata>(StringComparer.Ordinal);
+                foreach (var row in rows)
+                {
+                    if (cache != null && cache.ContainsKey(row.file_key))
+                        continue;
+
+                    var metadata = row.ToFileMetadata();
+                    byFileKey[metadata.FileKey] = metadata;
+                }
+
+                if (cache != null)
+                {
+                    // Snapshot contract: hot entries are returned by reference for read-only callers.
+                    foreach (var hotMetadata in cache.Values)
+                        byFileKey[hotMetadata.FileKey] = hotMetadata;
+                }
+
+                return byFileKey.Values
+                    .OrderBy(metadata => metadata.CreatedAt)
+                    .ThenBy(metadata => metadata.FileKey, StringComparer.Ordinal)
+                    .ToArray();
+            }
         }
 
         /// <summary>
@@ -3421,6 +3607,8 @@ LIMIT @limit;";
             if (string.IsNullOrWhiteSpace(tenantId))
                 throw new ArgumentException("TenantId cannot be empty", nameof(tenantId));
 
+            ct.ThrowIfCancellationRequested();
+
             if (TryTakePrefetchedPending(tenantId, out var prefetched))
                 return prefetched;
 
@@ -3431,6 +3619,7 @@ LIMIT @limit;";
                 if (gate.Wait(0))
                 {
                     gate.Release();
+                    ct.ThrowIfCancellationRequested();
                     // Re-check prefetch buffer: a concurrent writer may have enqueued an entry
                     // between the pendingCount check above and the gate acquisition.
                     if (TryTakePrefetchedPending(tenantId, out prefetched))
@@ -3440,6 +3629,7 @@ LIMIT @limit;";
 
                 await gate.WaitAsync(ct);
                 gate.Release();
+                ct.ThrowIfCancellationRequested();
 
                 if (TryTakePrefetchedPending(tenantId, out prefetched))
                     return prefetched;
@@ -3461,6 +3651,7 @@ LIMIT @limit;";
             FileMetadata? prefetchedInsideLock = null;
             try
             {
+                ct.ThrowIfCancellationRequested();
                 if (TryTakePrefetchedPending(tenantId, out var prefetchedUnderLock))
                 {
                     prefetchedInsideLock = prefetchedUnderLock;
@@ -3543,11 +3734,11 @@ LIMIT @limit;";
             if (transitions.Count == 0)
                 return null;
 
+            var operations = new List<PersistenceOperation>(transitions.Count);
             for (var i = 0; i < transitions.Count; i++)
-            {
-                var transition = transitions[i];
-                EnqueuePersistence(transition.Operation);
-            }
+                operations.Add(transitions[i].Operation);
+
+            await EnqueuePersistenceListAsync(operations).ConfigureAwait(false);
 
             var selected = transitions[0].Updated;
             _logger.LogDebug("Allocated file for processing: {FileKey}, Tenant: {TenantId}", selected.FileKey, tenantId);
@@ -3569,6 +3760,8 @@ LIMIT @limit;";
             if (batchSize <= 0)
                 throw new ArgumentException("Batch size must be greater than zero", nameof(batchSize));
 
+            ct.ThrowIfCancellationRequested();
+
             FileMetadata prefetched;
             var results = new List<FileMetadata>(batchSize);
             while (results.Count < batchSize && TryTakePrefetchedPending(tenantId, out prefetched))
@@ -3580,21 +3773,31 @@ LIMIT @limit;";
             // Fast-path: if no pending files, skip taking the tenant lock.
             if (_pendingFileCounts.TryGetValue(tenantId, out var pendingCount) && pendingCount <= 0)
             {
+                if (results.Count > 0)
+                    return results;
+
                 var gate = _tenantLocks.GetOrAdd(tenantId, _ => new SemaphoreSlim(1, 1));
                 if (!gate.Wait(0))
                 {
                     await gate.WaitAsync(ct);
                     gate.Release();
+                    ct.ThrowIfCancellationRequested();
 
                     while (results.Count < batchSize && TryTakePrefetchedPending(tenantId, out prefetched))
                         results.Add(prefetched);
 
                     if (results.Count >= batchSize)
                         return results;
+
+                    if (results.Count > 0
+                        && _pendingFileCounts.TryGetValue(tenantId, out pendingCount)
+                        && pendingCount <= 0)
+                        return results;
                 }
                 else
                 {
                     gate.Release();
+                    ct.ThrowIfCancellationRequested();
                 }
 
                 if (_pendingFileCounts.TryGetValue(tenantId, out pendingCount) && pendingCount <= 0)
@@ -3610,9 +3813,21 @@ LIMIT @limit;";
             var staleSkips = 0;
 
             // Acquire lock to ensure atomic dequeue-and-mark across concurrent callers
-            await tenantLock.WaitAsync(ct);
+            if (results.Count > 0)
+            {
+                // Prefetched leases have already been claimed; never block or throw
+                // cancellation while waiting for the lock, return the partial batch instead.
+                if (!tenantLock.Wait(0))
+                    return results;
+            }
+            else
+            {
+                await tenantLock.WaitAsync(ct);
+            }
             try
             {
+                if (results.Count == 0)
+                    ct.ThrowIfCancellationRequested();
                 while (results.Count < batchSize && TryTakePrefetchedPending(tenantId, out prefetched))
                     results.Add(prefetched);
 
@@ -3684,12 +3899,13 @@ LIMIT @limit;";
 
             // Non-critical follow-up work is intentionally done outside the tenant lock
             // to reduce contention among concurrent allocators for the same tenant.
+            var operations = new List<PersistenceOperation>(transitions.Count);
             for (var i = 0; i < transitions.Count; i++)
-            {
-                var transition = transitions[i];
-                EnqueuePersistence(transition.Operation);
-                results.Add(transition.Updated);
-            }
+                operations.Add(transitions[i].Operation);
+
+            await EnqueuePersistenceListAsync(operations).ConfigureAwait(false);
+            for (var i = 0; i < transitions.Count; i++)
+                results.Add(transitions[i].Updated);
 
             RecordPendingDequeueStats(dequeued, staleSkips);
             if (cacheRef != null)
@@ -4109,6 +4325,7 @@ LIMIT @limit;";
 
             try
             {
+                ct.ThrowIfCancellationRequested();
                 // If database doesn't exist, nothing to backup. Return a handle with null BackupPath;
                 // the lock is still held so the caller can safely create a fresh database.
                 if (!_fileSystem.File.Exists(dbPath))
@@ -4203,10 +4420,6 @@ LIMIT @limit;";
         // reducing the window in which a retried file is delayed from being re-allocated.
         private const int CompactionIntervalCycles = 20;
 
-        // Enqueues an operation for background persistence.
-        // If the queue is full (SQLite has been unavailable for a long time), the operation
-        // is dropped with a warning - memory state is already correct, so data is not lost
-        // within this process lifetime. On restart, the cleanup service reconciles disk vs metadata.
         private PersistenceOperation CreatePersistenceUpsert(FileMetadata metadata)
         {
             lock (_persistenceOrderLock)
@@ -4238,16 +4451,36 @@ LIMIT @limit;";
         private bool HasNewerCommittedOperation(PersistenceOperation operation)
         {
             lock (_persistenceOrderLock)
-                return _persistenceOrder.TryGetValue((operation.TenantId, operation.FileKey), out var state)
-                    && state.CommittedSequence > operation.Sequence;
+            {
+                if (_persistenceOrder.TryGetValue((operation.TenantId, operation.FileKey), out var state)
+                    && state.CommittedSequence > operation.Sequence)
+                {
+                    return true;
+                }
+
+                return _persistenceCommittedWatermarks.TryGetValue(
+                        GetPersistenceWatermarkKey(operation.TenantId, operation.FileKey),
+                        out var watermark)
+                    && watermark > operation.Sequence;
+            }
         }
 
         private bool HasNewerPersistenceOperation(PersistenceOperation operation)
         {
             lock (_persistenceOrderLock)
-                return _persistenceOrder.TryGetValue((operation.TenantId, operation.FileKey), out var state)
+            {
+                if (_persistenceOrder.TryGetValue((operation.TenantId, operation.FileKey), out var state)
                     && (state.CommittedSequence > operation.Sequence
-                        || state.Outstanding.Any(sequence => sequence > operation.Sequence));
+                        || state.Outstanding.Any(sequence => sequence > operation.Sequence)))
+                {
+                    return true;
+                }
+
+                return _persistenceCommittedWatermarks.TryGetValue(
+                        GetPersistenceWatermarkKey(operation.TenantId, operation.FileKey),
+                        out var watermark)
+                    && watermark > operation.Sequence;
+            }
         }
 
         private bool IsOutstandingPersistenceOperation(PersistenceOperation operation)
@@ -4261,6 +4494,9 @@ LIMIT @limit;";
         {
             lock (_persistenceOrderLock)
             {
+                if (committed)
+                    RecordPersistenceCommittedWatermarkLocked(operation);
+
                 var key = (operation.TenantId, operation.FileKey);
                 if (!_persistenceOrder.TryGetValue(key, out var state))
                     return;
@@ -4273,39 +4509,303 @@ LIMIT @limit;";
             }
         }
 
-        private void EnqueuePersistence(PersistenceOperation op)
+        private bool HasOtherOutstandingPersistenceOperation(PersistenceOperation operation)
         {
-            // Used by unit tests to avoid orphaned background workers.
-            // When disabled, persist inline and skip queueing/task signaling.
-            if (!_enableBackgroundPersistence)
+            lock (_persistenceOrderLock)
             {
-                _ = ExecuteBatch(op.TenantId, new List<PersistenceOperation> { op });
+                if (!_persistenceOrder.TryGetValue((operation.TenantId, operation.FileKey), out var state))
+                    return false;
+
+                foreach (var sequence in state.Outstanding)
+                {
+                    if (sequence != operation.Sequence)
+                        return true;
+                }
+
+                return false;
+            }
+        }
+
+        private static string GetPersistenceWatermarkKey(string tenantId, string fileKey) =>
+            $"{tenantId}\u001F{fileKey}";
+
+        private void RecordPersistenceCommittedWatermarkLocked(PersistenceOperation operation)
+        {
+            var key = GetPersistenceWatermarkKey(operation.TenantId, operation.FileKey);
+            if (_persistenceCommittedWatermarks.TryGetValue(key, out var existing))
+            {
+                if (operation.Sequence > existing)
+                    _persistenceCommittedWatermarks[key] = operation.Sequence;
                 return;
             }
 
-            if (TryWritePersistenceOperation(op))
+            _persistenceCommittedWatermarks[key] = operation.Sequence;
+            _persistenceCommittedWatermarkOrder.Enqueue(key);
+            while (_persistenceCommittedWatermarks.Count > _persistenceWatermarkRetentionLimit
+                && _persistenceCommittedWatermarkOrder.Count > 0)
+            {
+                var evictedKey = _persistenceCommittedWatermarkOrder.Dequeue();
+                _persistenceCommittedWatermarks.Remove(evictedKey);
+            }
+        }
+
+        private TenantPersistenceQueue GetTenantPersistenceQueue(string tenantId)
+        {
+            return _persistenceTenants.GetOrAdd(
+                tenantId,
+                id => new TenantPersistenceQueue(id));
+        }
+
+        private void PublishTenantRotation(TenantPersistenceQueue state)
+        {
+            if (state.InRotation == 0)
                 return;
 
-            var queueDepth = Volatile.Read(ref _persistenceChannelDepth);
-            if (queueDepth >= _persistenceQueueSoftMergeThreshold)
+            _persistenceRotation.Enqueue(state);
+            Interlocked.Increment(ref _persistenceRotationCount);
+        }
+
+        private void EnqueueTenantInRotationLocked(TenantPersistenceQueue state)
+        {
+            if (state.InRotation == 0)
             {
-                CoalescePersistenceOperation(op, queueDepth, "near_capacity");
+                state.InRotation = 1;
+                _persistenceRotation.Enqueue(state);
+                Interlocked.Increment(ref _persistenceRotationCount);
+            }
+        }
+
+        private async Task WaitForPersistenceAdmissionAsync(
+            string tenantId,
+            string fileKey,
+            CancellationToken ct)
+        {
+            while (true)
+            {
+                TaskCompletionSource<bool> capacitySignal;
+                lock (_persistenceCapacityLock)
+                    capacitySignal = _persistenceCapacitySignal;
+
+                if (_disposed)
+                    throw new ObjectDisposedException(nameof(MetadataRepository));
+
+                ct.ThrowIfCancellationRequested();
+
+                if (!_enableBackgroundPersistence)
+                    return;
+
+                if (Volatile.Read(ref _coalescedDepth) < _maxPersistenceQueueSize)
+                    return;
+
+                if (_persistenceTenants.TryGetValue(tenantId, out var state)
+                    && IsKeyInCoalescedQueue(state, fileKey))
+                {
+                    return;
+                }
+
+                if (HasOutstandingPersistenceForKey(tenantId, fileKey))
+                    return;
+
+                await WaitForPersistenceCapacityAsync(capacitySignal, ct).ConfigureAwait(false);
+            }
+        }
+
+        private async Task EnqueuePersistenceAsync(PersistenceOperation op)
+        {
+            try
+            {
+                // Used by unit tests to avoid orphaned background workers.
+                // When disabled, persist inline and skip queueing/task signaling.
+                if (!_enableBackgroundPersistence)
+                {
+                    _ = ExecuteBatch(op.TenantId, new List<PersistenceOperation> { op });
+                    return;
+                }
+
+                while (true)
+                {
+                    TaskCompletionSource<bool> capacitySignal;
+                    lock (_persistenceCapacityLock)
+                        capacitySignal = _persistenceCapacitySignal;
+
+                    if (_disposed)
+                        throw new ObjectDisposedException(nameof(MetadataRepository));
+
+                    var state = GetTenantPersistenceQueue(op.TenantId);
+                    var coalescedAtCapacity = Volatile.Read(ref _coalescedDepth) >= _maxPersistenceQueueSize;
+                    if (coalescedAtCapacity
+                        && !IsKeyInCoalescedQueue(state, op.FileKey)
+                        && !HasOtherOutstandingPersistenceOperation(op))
+                    {
+                        await WaitForPersistenceCapacityAsync(capacitySignal, CancellationToken.None).ConfigureAwait(false);
+                        continue;
+                    }
+
+                    var queueDepth = Volatile.Read(ref _persistenceChannelDepth);
+                    if (queueDepth >= _persistenceQueueSoftMergeThreshold
+                        && IsKeyInCoalescedQueue(state, op.FileKey))
+                    {
+                        var nearCapacityOutcome = CoalescePersistenceOperation(op, queueDepth, "near_capacity");
+                        if (nearCapacityOutcome != PersistenceCoalesceOutcome.NoCapacity)
+                            return;
+                    }
+
+                    if (TryWritePersistenceOperation(op))
+                        return;
+
+                    var outcome = CoalescePersistenceOperation(
+                        op,
+                        Volatile.Read(ref _persistenceChannelDepth),
+                        "queue_full");
+                    if (outcome != PersistenceCoalesceOutcome.NoCapacity)
+                        return;
+
+                    await WaitForPersistenceCapacityAsync(capacitySignal, CancellationToken.None).ConfigureAwait(false);
+                }
+            }
+            catch
+            {
+                // The operation was never admitted to a persistence queue; release ordering
+                // tracking so a cancelled/disposed waiter cannot leak an outstanding entry.
+                SettlePersistenceOperation(op, committed: false);
+                throw;
+            }
+        }
+
+        private async Task EnqueuePersistenceListAsync(IReadOnlyList<PersistenceOperation> operations)
+        {
+            for (var i = 0; i < operations.Count; i++)
+            {
+                try
+                {
+                    await EnqueuePersistenceAsync(operations[i]).ConfigureAwait(false);
+                }
+                catch
+                {
+                    for (var remaining = i + 1; remaining < operations.Count; remaining++)
+                        SettlePersistenceOperation(operations[remaining], committed: false);
+                    throw;
+                }
+            }
+        }
+
+        private bool IsKeyInCoalescedQueue(TenantPersistenceQueue state, string fileKey)
+        {
+            lock (state.QueueLock)
+                return state.Coalesced.ContainsKey(fileKey);
+        }
+
+        private bool HasOutstandingPersistenceForKey(string tenantId, string fileKey)
+        {
+            lock (_persistenceOrderLock)
+            {
+                return _persistenceOrder.TryGetValue((tenantId, fileKey), out var state)
+                    && state.Outstanding.Count > 0;
+            }
+        }
+
+        private async Task WaitForPersistenceCapacityAsync(
+            TaskCompletionSource<bool> signal,
+            CancellationToken ct)
+        {
+            ct.ThrowIfCancellationRequested();
+
+            var waitTask = signal.Task;
+
+            if (waitTask.IsCompleted)
+                return;
+
+            if (!ct.CanBeCanceled)
+            {
+                await waitTask.ConfigureAwait(false);
                 return;
             }
 
-            CoalescePersistenceOperation(op, queueDepth, "queue_full");
+            var cancelSignal = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            using (ct.Register(() => cancelSignal.TrySetResult(true)))
+            {
+                var completed = await Task.WhenAny(waitTask, cancelSignal.Task).ConfigureAwait(false);
+                if (completed != waitTask)
+                    ct.ThrowIfCancellationRequested();
+                else
+                    await waitTask.ConfigureAwait(false);
+            }
+        }
+
+        private void SignalPersistenceCapacityChanged()
+        {
+            TaskCompletionSource<bool> signal;
+            lock (_persistenceCapacityLock)
+            {
+                signal = _persistenceCapacitySignal;
+                _persistenceCapacitySignal =
+                    new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            }
+
+            signal.TrySetResult(true);
+        }
+
+        private void TrySignalPersistenceWork()
+        {
+            _persistenceWakeWriter.TryWrite(0);
+        }
+
+        private bool TryReserveChannelSlot()
+        {
+            while (true)
+            {
+                var depth = Volatile.Read(ref _persistenceChannelDepth);
+                if (depth >= _maxPersistenceQueueSize)
+                    return false;
+
+                if (Interlocked.CompareExchange(ref _persistenceChannelDepth, depth + 1, depth) == depth)
+                {
+                    UpdatePeakPersistenceDepth(depth + 1);
+                    return true;
+                }
+            }
+        }
+
+        private bool TryReserveCoalescedSlot()
+        {
+            while (true)
+            {
+                var depth = Volatile.Read(ref _coalescedDepth);
+                if (depth >= _maxPersistenceQueueSize)
+                    return false;
+
+                if (Interlocked.CompareExchange(ref _coalescedDepth, depth + 1, depth) == depth)
+                    return true;
+            }
+        }
+
+        private void ReleaseCoalescedSlots(int count)
+        {
+            if (count <= 0)
+                return;
+
+            var remaining = Interlocked.Add(ref _coalescedDepth, -count);
+            if (remaining < 0)
+                Interlocked.Add(ref _coalescedDepth, -remaining);
+            SignalPersistenceCapacityChanged();
         }
 
         private bool TryWritePersistenceOperation(PersistenceOperation op)
         {
-            Interlocked.Increment(ref _persistenceChannelDepth);
-            if (!_persistenceWriter.TryWrite(op))
-            {
-                Interlocked.Decrement(ref _persistenceChannelDepth);
+            if (_disposed)
                 return false;
+
+            if (!TryReserveChannelSlot())
+                return false;
+
+            var state = GetTenantPersistenceQueue(op.TenantId);
+            lock (state.QueueLock)
+            {
+                state.Queued.Enqueue(op);
+                EnqueueTenantInRotationLocked(state);
             }
 
-            UpdatePeakPersistenceDepth(Volatile.Read(ref _persistenceChannelDepth));
+            TrySignalPersistenceWork();
             return true;
         }
 
@@ -4322,46 +4822,96 @@ LIMIT @limit;";
             }
         }
 
-        private void CoalescePersistenceOperation(PersistenceOperation op, int queueDepth, string reason)
+        private PersistenceCoalesceOutcome TryCoalescePersistenceOperation(
+            TenantPersistenceQueue state,
+            PersistenceOperation op,
+            bool enforceCapacity,
+            bool signalWake = true,
+            bool slotAlreadyReserved = false)
         {
-            var compositeKey = $"{op.TenantId}\u001F{op.FileKey}";
-            var added = CoalesceLatestPersistenceOperation(compositeKey, op);
-
-            if (added)
-                Interlocked.Increment(ref _coalescedDepth);
-
-            if (Interlocked.Increment(ref _coalescedLogCounter) % 256 == 1)
+            var changed = false;
+            PersistenceCoalesceOutcome outcome;
+            lock (state.QueueLock)
             {
-                _logger.LogWarning(
-                    "Persistence queue {Reason} at {QueueDepth}/{QueueLimit}; coalescing latest state. CoalescedCount={CoalescedCount}",
-                    reason, queueDepth, _maxPersistenceQueueSize, Volatile.Read(ref _coalescedDepth));
-            }
-        }
-
-        private bool CoalesceLatestPersistenceOperation(string compositeKey, PersistenceOperation op)
-        {
-            while (true)
-            {
-                if (_coalescedPersistenceOps.TryGetValue(compositeKey, out var existing))
+                if (state.Coalesced.TryGetValue(op.FileKey, out var existing))
                 {
                     if (existing.Sequence >= op.Sequence)
                     {
                         SettlePersistenceOperation(op, committed: false);
-                        return false;
+                        outcome = PersistenceCoalesceOutcome.Superseded;
                     }
-
-                    if (_coalescedPersistenceOps.TryUpdate(compositeKey, op, existing))
+                    else
                     {
+                        state.Coalesced[op.FileKey] = op;
                         SettlePersistenceOperation(existing, committed: false);
-                        return false;
+                        EnqueueTenantInRotationLocked(state);
+                        changed = true;
+                        outcome = PersistenceCoalesceOutcome.Replaced;
                     }
-
-                    continue;
                 }
+                else
+                {
+                    if (enforceCapacity && !TryReserveCoalescedSlot())
+                        return PersistenceCoalesceOutcome.NoCapacity;
 
-                if (_coalescedPersistenceOps.TryAdd(compositeKey, op))
-                    return true;
+                    if (!enforceCapacity && !slotAlreadyReserved)
+                        Interlocked.Increment(ref _coalescedDepth);
+
+                    state.Coalesced[op.FileKey] = op;
+                    EnqueueTenantInRotationLocked(state);
+                    changed = true;
+                    outcome = PersistenceCoalesceOutcome.Added;
+                }
             }
+
+            if (changed && signalWake)
+                TrySignalPersistenceWork();
+
+            return outcome;
+        }
+
+        private PersistenceCoalesceOutcome CoalescePersistenceOperation(
+            PersistenceOperation op,
+            int queueDepth,
+            string reason)
+        {
+            var outcome = TryCoalescePersistenceOperation(
+                GetTenantPersistenceQueue(op.TenantId),
+                op,
+                enforceCapacity: _enableBackgroundPersistence);
+
+            if (outcome == PersistenceCoalesceOutcome.Added || outcome == PersistenceCoalesceOutcome.Replaced)
+            {
+                var coalesceCount = Interlocked.Increment(ref _coalescedLogCounter);
+                if (coalesceCount % 256 == 0)
+                {
+                    try
+                    {
+                        _logger.LogWarning(
+                            "Persistence queue backpressure ({Reason}): coalesced write for tenant {TenantId}, file {FileKey} at queue depth {QueueDepth} (coalesced depth {CoalescedDepth}, coalesced writes {CoalesceCount}).",
+                            reason,
+                            op.TenantId,
+                            op.FileKey,
+                            queueDepth,
+                            Volatile.Read(ref _coalescedDepth),
+                            coalesceCount);
+                    }
+                    catch
+                    {
+                        // Logging failures must never surface on the persistence path.
+                    }
+                }
+            }
+
+            return outcome;
+        }
+
+        private enum PersistenceCoalesceOutcome
+        {
+            Added,
+            Replaced,
+            Superseded,
+            NoCapacity
         }
 
         // Background loop: waits for channel data or periodic timeout, then drains in one pass,
@@ -4450,7 +5000,7 @@ LIMIT @limit;";
             using var waitCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
 
             // Periodic timeout keeps coalesced-only writes moving even when no new channel items arrive.
-            var waitToReadTask = _persistenceReader.WaitToReadAsync(waitCts.Token).AsTask();
+            var waitToReadTask = _persistenceWakeReader.WaitToReadAsync(waitCts.Token).AsTask();
             var timeoutTask = Task.Delay(TimeSpan.FromSeconds(_persistenceIntervalSeconds), waitCts.Token);
             var completed = await Task.WhenAny(waitToReadTask, timeoutTask).ConfigureAwait(false);
 
@@ -4459,146 +5009,258 @@ LIMIT @limit;";
             if (ct.IsCancellationRequested)
                 throw new OperationCanceledException(ct);
 
-            if (completed == waitToReadTask && !await waitToReadTask.ConfigureAwait(false))
-                throw new OperationCanceledException(ct);
+            if (completed == waitToReadTask)
+            {
+                if (!await waitToReadTask.ConfigureAwait(false))
+                    throw new OperationCanceledException(ct);
+
+                while (_persistenceWakeReader.TryRead(out _))
+                {
+                    // Drain coalesced wake notifications; pending work itself lives per tenant.
+                }
+            }
         }
 
-        // Drains queued and coalesced operations in bounded batches.
-        // Operations are grouped by tenantId and flushed in a single SQLite transaction
-        // per tenant, minimising fsync overhead and memory spikes.
-        private void DrainPersistenceQueueForTenant(string tenantId)
+        // Flushes only this tenant's pending operations. The per-tenant commit lock makes this a
+        // targeted barrier: if the background loop already dequeued operations for this tenant,
+        // this call waits for that in-flight commit to finish before reading SQLite. Other
+        // tenants are never scanned, dequeued, or requeued.
+        private bool DrainPersistenceQueueForTenant(string tenantId)
         {
-            // Always take the drain lock, even when both queues look empty: the background loop
-            // decrements the queue depth when it dequeues an operation, and only the lock makes the
-            // subsequent page read wait until that in-flight operation is committed.
-            lock (_persistenceDrainLock)
+            if (!_persistenceTenants.TryGetValue(tenantId, out var state))
+                return true;
+
+            lock (state.CommitLock)
             {
-                var byTenant = new Dictionary<string, Dictionary<string, PersistenceOperation>>(StringComparer.Ordinal);
-                var deferred = new List<PersistenceOperation>();
+                return DrainTenantPersistenceLocked(state);
+            }
+        }
 
-                foreach (var entry in _coalescedPersistenceOps)
+        private bool DrainTenantPersistenceLocked(TenantPersistenceQueue state)
+        {
+            while (true)
+            {
+                var batch = TakeTenantPersistenceBatch(state, _maxDrainBatchSize);
+                if (batch.Operations.Count == 0)
                 {
-                    var separatorIndex = entry.Key.IndexOf('\u001F');
-                    var entryTenantId = separatorIndex > 0 ? entry.Key.Substring(0, separatorIndex) : entry.Key;
-                    if (!string.Equals(entryTenantId, tenantId, StringComparison.Ordinal))
-                        continue;
-
-                    if (_coalescedPersistenceOps.TryRemove(entry.Key, out var coalescedOperation))
-                    {
-                        Interlocked.Decrement(ref _coalescedDepth);
-                        AddLatestOperationToTenantBucket(byTenant, coalescedOperation);
-                    }
+                    ReleaseCoalescedSlots(batch.ReservedCoalescedSequences.Count);
+                    return true;
                 }
 
-                while (_persistenceReader.TryRead(out var queuedOperation))
-                {
-                    Interlocked.Decrement(ref _persistenceChannelDepth);
-                    if (string.Equals(queuedOperation.TenantId, tenantId, StringComparison.Ordinal))
-                        AddLatestOperationToTenantBucket(byTenant, queuedOperation);
-                    else
-                        deferred.Add(queuedOperation);
-                }
-
-                // Operations for other tenants are put back in their original order.
-                foreach (var operation in deferred)
-                {
-                    if (!TryWritePersistenceOperation(operation))
-                        CoalescePersistenceOperation(operation, Volatile.Read(ref _persistenceChannelDepth), "tenant_drain_requeue");
-                }
-
-                foreach (var tenantBucket in byTenant)
-                    ExecuteBatch(tenantBucket.Key, tenantBucket.Value.Values.ToList());
+                if (!ExecutePersistenceBatchWithReservations(state, batch))
+                    return false;
             }
         }
 
         private void DrainPersistenceQueue()
         {
-            lock (_persistenceDrainLock)
+            while (DrainPersistenceBatch())
             {
-                while (DrainPersistenceBatch())
-                {
-                    // Keep draining until both queues are empty.
-                }
+                // Keep draining until no fair batch makes progress or a failure requeues work.
             }
         }
 
+        // Bounded, fair drain: pick tenants in round-robin order, give each tenant a bounded
+        // share of the global batch budget, and never scan or requeue another tenant's queue.
         private bool DrainPersistenceBatch()
         {
-            var byTenant = new Dictionary<string, Dictionary<string, PersistenceOperation>>(StringComparer.Ordinal);
-            int drainedCount = 0;
+            var budget = _maxDrainBatchSize;
+            if (budget <= 0)
+                return false;
 
-            // Use IsEmpty (O(1)) rather than _coalescedDepth > 0 to decide whether coalesced
-            // entries need draining.  _coalescedDepth is a best-effort monitoring counter: a
-            // race between CoalescePersistenceOperation and the drain's TryRemove can leave the
-            // counter at 0 while an entry still exists in the map.  Falling back to IsEmpty
-            // eliminates this blind-spot: if any entry is present it will always be found.
-            var hasCoalesced = !_coalescedPersistenceOps.IsEmpty;
-            var maxQueuedThisBatch = hasCoalesced && _maxDrainBatchSize > 1
-                ? _maxDrainBatchSize - 1
-                : _maxDrainBatchSize;
+            var initialActive = Math.Max(1, Volatile.Read(ref _persistenceRotationCount));
+            var perTenantLimit = Math.Max(1, budget / initialActive);
+            var requeueStates = new List<TenantPersistenceQueue>();
+            var drainedCount = 0;
+            var tenantCount = 0;
+            var encounteredFailure = false;
 
-            while (drainedCount < maxQueuedThisBatch && _persistenceReader.TryRead(out var queuedOp))
+            while (budget > 0 && _persistenceRotation.TryDequeue(out var state))
             {
-                drainedCount++;
-                Interlocked.Decrement(ref _persistenceChannelDepth);
-                AddLatestOperationToTenantBucket(byTenant, queuedOp);
+                Interlocked.Decrement(ref _persistenceRotationCount);
+
+                ProcessTenantPersistenceState(
+                    state,
+                    Math.Min(perTenantLimit, budget),
+                    out var drained,
+                    out var failed);
+
+                if (drained > 0)
+                {
+                    drainedCount += drained;
+                    tenantCount++;
+                    budget -= drained;
+                }
+
+                if (failed)
+                    encounteredFailure = true;
+
+                var hasPending = false;
+                lock (state.QueueLock)
+                {
+                    hasPending = state.Queued.Count > 0 || state.Coalesced.Count > 0;
+                    if (!hasPending)
+                        state.InRotation = 0;
+                }
+
+                if (hasPending)
+                    requeueStates.Add(state);
             }
 
-            if (drainedCount < _maxDrainBatchSize && !_coalescedPersistenceOps.IsEmpty)
+            foreach (var state in requeueStates)
             {
-                foreach (var coalesced in _coalescedPersistenceOps)
+                lock (state.QueueLock)
                 {
-                    if (drainedCount >= _maxDrainBatchSize)
-                        break;
-
-                    if (!_coalescedPersistenceOps.TryRemove(coalesced.Key, out var coalescedOp))
-                        continue;
-
-                    drainedCount++;
-                    Interlocked.Decrement(ref _coalescedDepth);
-                    AddLatestOperationToTenantBucket(byTenant, coalescedOp);
+                    // InRotation remains set while the state is being processed, so a concurrent
+                    // enqueue cannot add a duplicate rotation entry.
+                    if (state.InRotation != 0)
+                        PublishTenantRotation(state);
                 }
             }
 
             if (drainedCount == 0)
                 return false;
 
-            var encounteredFailure = false;
-            foreach (var kvp in byTenant)
-            {
-                if (!ExecuteBatch(kvp.Key, kvp.Value.Values.ToList()))
-                    encounteredFailure = true;
-            }
-
             _logger.LogDebug(
                 "Flushed persistence batch: {Drained} operations, {TenantBuckets} tenant bucket(s), RemainingQueue={QueueDepth}, RemainingCoalesced={CoalescedDepth}",
                 drainedCount,
-                byTenant.Count,
+                tenantCount,
                 Volatile.Read(ref _persistenceChannelDepth),
                 Volatile.Read(ref _coalescedDepth));
 
             return !encounteredFailure;
         }
 
-        private void AddLatestOperationToTenantBucket(
-            Dictionary<string, Dictionary<string, PersistenceOperation>> byTenant,
-            PersistenceOperation op)
+        private void ProcessTenantPersistenceState(
+            TenantPersistenceQueue state,
+            int maxOperations,
+            out int drained,
+            out bool failed)
         {
-            if (!byTenant.TryGetValue(op.TenantId, out var bucket))
+            lock (state.CommitLock)
             {
-                bucket = new Dictionary<string, PersistenceOperation>(StringComparer.Ordinal);
-                byTenant[op.TenantId] = bucket;
+                var batch = TakeTenantPersistenceBatch(state, maxOperations);
+                drained = batch.Operations.Count;
+                if (drained == 0)
+                {
+                    ReleaseCoalescedSlots(batch.ReservedCoalescedSequences.Count);
+                    failed = false;
+                    return;
+                }
+
+                failed = !ExecutePersistenceBatchWithReservations(state, batch);
+            }
+        }
+
+        private TenantPersistenceBatch TakeTenantPersistenceBatch(TenantPersistenceQueue state, int maxOperations)
+        {
+            var batch = new TenantPersistenceBatch();
+            if (maxOperations <= 0)
+                return batch;
+
+            var byFileKey = new Dictionary<string, PersistenceOperation>(StringComparer.Ordinal);
+            var channelSlotsFreed = 0;
+            lock (state.QueueLock)
+            {
+                var hasCoalesced = state.Coalesced.Count > 0;
+                var maxQueued = hasCoalesced && maxOperations > 1
+                    ? maxOperations - 1
+                    : (hasCoalesced ? 0 : maxOperations);
+                var taken = 0;
+
+                while (taken < maxQueued && state.Queued.Count > 0)
+                {
+                    var op = state.Queued.Dequeue();
+                    taken++;
+                    channelSlotsFreed++;
+                    AddLatestPersistenceOperation(byFileKey, op);
+                }
+
+                if (taken < maxOperations && state.Coalesced.Count > 0)
+                {
+                    var remaining = maxOperations - taken;
+                    var keys = new List<string>(Math.Min(state.Coalesced.Count, remaining));
+                    foreach (var key in state.Coalesced.Keys)
+                    {
+                        keys.Add(key);
+                        if (keys.Count >= remaining)
+                            break;
+                    }
+
+                    foreach (var key in keys)
+                    {
+                        if (!state.Coalesced.TryGetValue(key, out var op))
+                            continue;
+
+                        state.Coalesced.Remove(key);
+                        batch.ReservedCoalescedSequences.Add(op.Sequence);
+                        AddLatestPersistenceOperation(byFileKey, op);
+                    }
+                }
             }
 
+            if (channelSlotsFreed > 0)
+            {
+                ReleaseChannelSlots(channelSlotsFreed);
+            }
+
+            batch.Operations.AddRange(byFileKey.Values);
+            if (batch.Operations.Count > 0 || batch.ReservedCoalescedSequences.Count > 0)
+                SignalPersistenceCapacityChanged();
+
+            return batch;
+        }
+
+        private void ReleaseChannelSlots(int count)
+        {
+            if (count <= 0)
+                return;
+
+            var remaining = Interlocked.Add(ref _persistenceChannelDepth, -count);
+            if (remaining < 0)
+                Interlocked.Add(ref _persistenceChannelDepth, -remaining);
+            SignalPersistenceCapacityChanged();
+        }
+
+        private void AddLatestPersistenceOperation(
+            Dictionary<string, PersistenceOperation> bucket,
+            PersistenceOperation op)
+        {
             if (!bucket.TryGetValue(op.FileKey, out var existing))
+            {
                 bucket[op.FileKey] = op;
-            else if (op.Sequence > existing.Sequence)
+                return;
+            }
+
+            if (op.Sequence > existing.Sequence)
             {
                 bucket[op.FileKey] = op;
                 SettlePersistenceOperation(existing, committed: false);
             }
             else
+            {
                 SettlePersistenceOperation(op, committed: false);
+            }
+        }
+
+        private bool ExecutePersistenceBatchWithReservations(
+            TenantPersistenceQueue state,
+            TenantPersistenceBatch batch)
+        {
+            if (batch.Operations.Count == 0)
+            {
+                ReleaseCoalescedSlots(batch.ReservedCoalescedSequences.Count);
+                return true;
+            }
+
+            var pendingReserved = new HashSet<long>(batch.ReservedCoalescedSequences);
+            var success = ExecuteBatch(state.TenantId, batch.Operations, pendingReserved);
+            if (success)
+                ReleaseCoalescedSlots(batch.ReservedCoalescedSequences.Count);
+            else if (pendingReserved.Count > 0)
+                ReleaseCoalescedSlots(pendingReserved.Count);
+
+            return success;
         }
 
         private void ExecuteDirectBatch(string tenantId, IReadOnlyList<PersistenceOperation> ops, bool settleOnFailure = true)
@@ -4855,7 +5517,10 @@ LIMIT @limit;";
 
         // Writes a batch of operations for a single tenant inside one SQLite transaction.
         // Errors are logged but never propagated -- SQLite unavailability must never fail writes.
-        private bool ExecuteBatch(string tenantId, List<PersistenceOperation> ops)
+        private bool ExecuteBatch(
+            string tenantId,
+            List<PersistenceOperation> ops,
+            HashSet<long>? pendingReserved = null)
         {
             try
             {
@@ -4869,12 +5534,14 @@ LIMIT @limit;";
                     "Physical files are safe on disk; metadata may be lost if process restarts before SQLite recovers.",
                     tenantId, ops.Count);
 
-                RequeueFailedPersistenceBatch(ops);
+                RequeueFailedPersistenceBatch(ops, pendingReserved);
                 return false;
             }
         }
 
-        private void RequeueFailedPersistenceBatch(List<PersistenceOperation> ops)
+        private void RequeueFailedPersistenceBatch(
+            List<PersistenceOperation> ops,
+            HashSet<long>? pendingReserved = null)
         {
             if (!_enableBackgroundPersistence || _disposed || ops.Count == 0)
             {
@@ -4891,10 +5558,19 @@ LIMIT @limit;";
                 // A diagnostic can fail after SQL committed; settled operations must never retry.
                 if (!IsOutstandingPersistenceOperation(op))
                     continue;
-                var compositeKey = $"{op.TenantId}\u001F{op.FileKey}";
-                if (CoalesceLatestPersistenceOperation(compositeKey, op))
+
+                var state = GetTenantPersistenceQueue(op.TenantId);
+                var reserved = pendingReserved != null && pendingReserved.Contains(op.Sequence);
+                var outcome = TryCoalescePersistenceOperation(
+                    state,
+                    op,
+                    enforceCapacity: false,
+                    signalWake: false,
+                    slotAlreadyReserved: reserved);
+                if (outcome == PersistenceCoalesceOutcome.Added || outcome == PersistenceCoalesceOutcome.Replaced)
                 {
-                    Interlocked.Increment(ref _coalescedDepth);
+                    if (outcome == PersistenceCoalesceOutcome.Added && reserved)
+                        pendingReserved!.Remove(op.Sequence);
                     coalescedAdded++;
                 }
                 else
@@ -5154,6 +5830,7 @@ ON CONFLICT(file_key) DO UPDATE SET
                 return;
 
             _disposed = true;
+            SignalPersistenceCapacityChanged();
 
             if (_enableBackgroundPersistence)
             {
@@ -5166,7 +5843,7 @@ ON CONFLICT(file_key) DO UPDATE SET
                 // 1. Complete the channel writer so WaitToReadAsync returns false gracefully,
                 // allowing the persistence loop to exit without OperationCanceledException
                 // and proceed to the final DrainPersistenceQueue() call.
-                _persistenceWriter.Complete();
+                _persistenceWakeWriter.TryComplete();
 
                 // 2. Cancel as fallback safety net in case the loop is stuck elsewhere.
                 _persistenceCts.Cancel();
@@ -5235,13 +5912,22 @@ ON CONFLICT(file_key) DO UPDATE SET
             _processingByStartTimeLocks.Clear();
             _delayedQueues.Clear();
             _delayedQueueLocks.Clear();
-            _coalescedPersistenceOps.Clear();
+            _persistenceTenants.Clear();
+            while (_persistenceRotation.TryDequeue(out _))
+            {
+                // Release tenant queue references retained by pending rotation entries.
+            }
+            Interlocked.Exchange(ref _persistenceRotationCount, 0);
             _databaseLocks.Clear();
             _cacheMutationLocks.Clear();
             _hydratedTenants.Clear();
             _startupMutatedKeys.Clear();
             lock (_persistenceOrderLock)
+            {
                 _persistenceOrder.Clear();
+                _persistenceCommittedWatermarks.Clear();
+                _persistenceCommittedWatermarkOrder.Clear();
+            }
 
             // 4. Dispose all tenant locks
             foreach (var semaphore in _tenantLocks.Values)

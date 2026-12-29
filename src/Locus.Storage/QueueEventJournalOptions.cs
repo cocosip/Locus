@@ -107,6 +107,16 @@ namespace Locus.Storage
         public int MaxTenantsPerCycle { get; set; } = 8;
 
         /// <summary>
+        /// Gets or sets the maximum number of tenants projected concurrently within one cycle.
+        /// Values greater than 1 opt into bounded cross-tenant concurrent scheduling so a blocked
+        /// tenant does not stall independent tenants; each tenant is still serialized by its own
+        /// projection lock, and <see cref="MaxTenantsPerCycle"/> and
+        /// <see cref="MaxProjectionTimePerCycle"/> still bound the cycle.
+        /// Default: 1 (sequential tenant projection).
+        /// </summary>
+        public int MaxConcurrentTenantProjections { get; set; } = 1;
+
+        /// <summary>
         /// Gets or sets the delay between projection cycles when work remains.
         /// Default: 500 milliseconds.
         /// </summary>
@@ -192,6 +202,9 @@ namespace Locus.Storage
 
             if (MaxTenantsPerCycle <= 0)
                 throw new InvalidOperationException("QueueEventJournal.MaxTenantsPerCycle must be greater than zero");
+
+            if (MaxConcurrentTenantProjections <= 0)
+                throw new InvalidOperationException("QueueEventJournal.MaxConcurrentTenantProjections must be greater than zero");
 
             if (BusyCycleDelay < TimeSpan.Zero)
                 throw new InvalidOperationException("QueueEventJournal.BusyCycleDelay cannot be negative");

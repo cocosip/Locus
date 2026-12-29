@@ -910,6 +910,60 @@ namespace Locus.Storage.Tests
         }
 
         [Fact]
+        public async Task GetNextPendingBatchAsync_UnderLockContentionWithCancellation_ReturnsPrefetchedRemainder()
+        {
+            var ct = TestContext.Current.CancellationToken;
+            const int fileCount = 4;
+            for (var i = 0; i < fileCount; i++)
+            {
+                var metadata = CreateMetadata($"prefetch-cancel-{i:D2}", FileProcessingStatus.Pending);
+                metadata.CreatedAt = DateTime.UtcNow.AddTicks(i);
+                await _repository.AddOrUpdateAsync(metadata, ct);
+            }
+
+            var tenantLocks = GetTenantLocks(_repository);
+            var tenantLock = tenantLocks.GetOrAdd(_tenantId, _ => new SemaphoreSlim(1, 1));
+
+            await tenantLock.WaitAsync(ct);
+            Task<FileMetadata?> firstTask;
+            try
+            {
+                firstTask = _repository.GetNextPendingFileAsync(_tenantId, ct);
+                Assert.False(firstTask.IsCompleted);
+            }
+            finally
+            {
+                tenantLock.Release();
+            }
+
+            var first = await firstTask.WaitAsync(TimeSpan.FromSeconds(5), ct);
+            Assert.NotNull(first);
+            Assert.Equal(0, GetPendingCount(_repository, _tenantId));
+
+            await tenantLock.WaitAsync(ct);
+            try
+            {
+                using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                var batchTask = _repository.GetNextPendingBatchAsync(_tenantId, fileCount, cts.Token);
+                cts.Cancel();
+
+                var remaining = (await batchTask.WaitAsync(TimeSpan.FromSeconds(5), ct)).ToList();
+                Assert.Equal(fileCount - 1, remaining.Count);
+                Assert.Equal(fileCount - 1, remaining.Select(x => x.FileKey).Distinct().Count());
+                Assert.DoesNotContain(first!.FileKey, remaining.Select(x => x.FileKey));
+                Assert.All(remaining, x =>
+                {
+                    Assert.Equal(FileProcessingStatus.Processing, x.Status);
+                    Assert.NotNull(x.ProcessingStartTime);
+                });
+            }
+            finally
+            {
+                tenantLock.Release();
+            }
+        }
+
+        [Fact]
         public async Task GetNextPendingFileAsync_PrefetchStaleEntry_IsDiscardedAfterTimeoutReset()
         {
             const int fileCount = 4;

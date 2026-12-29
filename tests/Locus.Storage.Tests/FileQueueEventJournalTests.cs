@@ -636,8 +636,10 @@ namespace Locus.Storage.Tests
             Assert.Contains($"\"baseOffset\":{compactedOffset}", _fileSystem.File.ReadAllText(statePath));
         }
 
-        [Fact]
-        public async Task AppendAsync_AfterCompactionByAnotherInstance_PreservesCompactedBaseOffset()
+        [Theory]
+        [InlineData(QueueEventJournalAckMode.Durable)]
+        [InlineData(QueueEventJournalAckMode.Balanced)]
+        public async Task AppendAsync_AfterCompactionByAnotherInstance_PreservesCompactedBaseOffset(QueueEventJournalAckMode ackMode)
         {
             var tenantId = "tenant-cross-instance-compact";
             var queueDirectory = Path.Combine(_queueDirectory, "cross-instance-compact");
@@ -648,7 +650,7 @@ namespace Locus.Storage.Tests
                 {
                     QueueDirectory = queueDirectory,
                     JournalFormat = JournalFormat.BinaryV1,
-                    AckMode = QueueEventJournalAckMode.Durable,
+                    AckMode = ackMode,
                     StateFlushDebounce = TimeSpan.FromMinutes(5),
                 });
 
@@ -659,7 +661,7 @@ namespace Locus.Storage.Tests
                 {
                     QueueDirectory = queueDirectory,
                     JournalFormat = JournalFormat.BinaryV1,
-                    AckMode = QueueEventJournalAckMode.Durable,
+                    AckMode = ackMode,
                     StateFlushDebounce = TimeSpan.FromMinutes(5),
                 });
 
@@ -688,6 +690,72 @@ namespace Locus.Storage.Tests
                 FileKey = "file-003",
                 EventType = QueueEventType.Accepted
             }, CancellationToken.None);
+
+            var baseOffset = await journalA.GetBaseOffsetAsync(tenantId, CancellationToken.None);
+            var remainingBatch = await journalA.ReadBatchAsync(tenantId, compactedOffset, 10, CancellationToken.None);
+
+            Assert.Equal(compactedOffset, baseOffset);
+            Assert.Equal(new[] { "file-002", "file-003" }, remainingBatch.Records.Select(record => record.FileKey));
+        }
+
+        [Fact]
+        public async Task AppendAsync_WithAsyncAckMode_AfterCompactionByAnotherInstance_PreservesCompactedBaseOffset()
+        {
+            var tenantId = "tenant-cross-instance-compact-async";
+            var queueDirectory = Path.Combine(_queueDirectory, "cross-instance-compact-async");
+            using var journalA = new FileQueueEventJournal(
+                _fileSystem,
+                new Mock<ILogger<FileQueueEventJournal>>().Object,
+                new QueueEventJournalOptions
+                {
+                    QueueDirectory = queueDirectory,
+                    JournalFormat = JournalFormat.BinaryV1,
+                    AckMode = QueueEventJournalAckMode.Async,
+                    EnableProjection = false,
+                    StateFlushDebounce = TimeSpan.FromMinutes(5),
+                });
+
+            using var journalB = new FileQueueEventJournal(
+                _fileSystem,
+                new Mock<ILogger<FileQueueEventJournal>>().Object,
+                new QueueEventJournalOptions
+                {
+                    QueueDirectory = queueDirectory,
+                    JournalFormat = JournalFormat.BinaryV1,
+                    AckMode = QueueEventJournalAckMode.Async,
+                    EnableProjection = false,
+                    StateFlushDebounce = TimeSpan.FromMinutes(5),
+                });
+
+            await journalA.AppendAsync(new QueueEventRecord
+            {
+                TenantId = tenantId,
+                FileKey = "file-001",
+                EventType = QueueEventType.Accepted
+            }, CancellationToken.None);
+
+            await journalA.AppendAsync(new QueueEventRecord
+            {
+                TenantId = tenantId,
+                FileKey = "file-002",
+                EventType = QueueEventType.Accepted
+            }, CancellationToken.None);
+
+            // Async acknowledges before the background write; wait until both records are
+            // readable so journalA has an active append path before journalB compacts the log.
+            await WaitForJournalRecordAsync(journalA, tenantId, expectedCount: 2, CancellationToken.None);
+
+            var firstBatch = await journalB.ReadBatchAsync(tenantId, 0, 1, CancellationToken.None);
+            var compactedOffset = await journalB.CompactAsync(tenantId, firstBatch.NextOffset, CancellationToken.None);
+
+            await journalA.AppendAsync(new QueueEventRecord
+            {
+                TenantId = tenantId,
+                FileKey = "file-003",
+                EventType = QueueEventType.Accepted
+            }, CancellationToken.None);
+
+            await WaitForJournalRecordAsync(journalA, tenantId, expectedCount: 2, CancellationToken.None);
 
             var baseOffset = await journalA.GetBaseOffsetAsync(tenantId, CancellationToken.None);
             var remainingBatch = await journalA.ReadBatchAsync(tenantId, compactedOffset, 10, CancellationToken.None);

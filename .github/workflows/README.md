@@ -21,7 +21,7 @@ build and verification steps differ:
 | --- | --- | --- |
 | `push` | `master` | Build + test → pack + package content verification (no publish) |
 | `pull_request` | Target branch `master` | Build + test (no pack) |
-| `push` | Version tag `v2.2.3` or `2.2.3` | Build + test + pack + publish to NuGet / GitHub Release |
+| `push` | Version tag `v2.3.0` or `2.3.0` | Build + test + pack + publish to NuGet / GitHub Release |
 | `workflow_dispatch` | Manual | Same as a PR: build + test |
 | Anything else | `dev`, `feature/**`, ... | Nothing runs |
 
@@ -89,7 +89,7 @@ Edit `common.props` in the repository root and update the following:
 <Company>Your Company</Company>
 <PackageProjectUrl>https://github.com/yourusername/Locus</PackageProjectUrl>
 <RepositoryUrl>https://github.com/yourusername/Locus</RepositoryUrl>
-<Version>2.2.3</Version>
+<Version>2.3.0</Version>
 ```
 
 ### 3. Configure branch protection (optional but recommended)
@@ -103,14 +103,14 @@ Edit `common.props` in the repository root and update the following:
 
 ## Releasing a new version
 
-1. **Bump the version**: change `<Version>` in `common.props` (for example `2.2.3`), commit, and push
+1. **Bump the version**: change `<Version>` in `common.props` (for example `2.3.0`), commit, and push
    to `master`
 2. **Wait for the `master` build and tests to pass** (the package has already been packed and verified
    at this point)
 3. **Create and push a matching tag**:
    ```bash
-   git tag v2.2.3
-   git push origin v2.2.3
+   git tag v2.3.0
+   git push origin v2.3.0
    ```
    If the tag does not match `common.props`, or does not point at HEAD, the pipeline fails before
    compiling.
@@ -123,7 +123,7 @@ Edit `common.props` in the repository root and update the following:
 - **MINOR**: backward-compatible functionality
 - **PATCH**: backward-compatible bug fixes
 
-Prerelease versions (such as `v2.2.3-rc.1`) create a GitHub prerelease and are marked as prerelease on
+Prerelease versions (such as `v2.3.0-rc.1`) create a GitHub prerelease and are marked as prerelease on
 NuGet.
 
 ## Release notes

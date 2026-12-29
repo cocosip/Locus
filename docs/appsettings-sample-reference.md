@@ -1,7 +1,8 @@
 # appsettings.sample.json Configuration Reference
 
-This document corresponds to [appsettings.sample.json](../src/Locus/appsettings.sample.json) and uses
-`jsonc` comments to explain the role, usage, and main trade-offs of each field in the configuration file.
+This document corresponds to [appsettings.sample.json](../src/Locus/appsettings.sample.json) for Locus
+2.3.0 and uses `jsonc` comments to explain the role, usage, and main trade-offs of each field in the
+configuration file.
 
 ## Usage Notes
 
@@ -130,21 +131,28 @@ When `LocusOptions` or any child `Options` structure it references changes, upda
       // Whether to enable asynchronous persistence after metadata writes. true: the hot path updates
       // memory/queues first, then a background loop batch-writes to SQLite, giving better throughput. false:
       // closer to synchronous persistence, usually used only for troubleshooting or specific consistency
-      // validation.
+      // validation. With write-behind enabled, cold-state writes, paged listings, snapshots, and
+      // import-operation lookups drain only the target tenant; snapshot capture and import-operation lookup
+      // fail closed if that tenant drain fails.
       "EnableBackgroundPersistence": true,
 
-      // Maximum capacity of the background persistence queue. The higher the write peak, the more it can be
-      // raised. Too small a queue makes foreground writes feel backpressure sooner; too large a one consumes
-      // more memory.
+      // Maximum capacity of the global primary background persistence queue. In addition to that separate
+      // global primary limit, all tenants' secondary coalesced maps storing the latest state per file key
+      // share one global admission limit of MaxQueueSize; retries requeued into a secondary map can exceed
+      // that secondary admission limit. New-key callers can wait for admission before the in-memory cache is
+      // published, while failed SQLite batches are requeued/coalesced so retries are retained. Raising it
+      // absorbs larger write peaks; too small a value applies backpressure sooner; too large consumes more
+      // memory.
       "MaxQueueSize": 500000,
 
-      // Maximum number of metadata operations persisted per background drain round. Raising it improves batch
-      // write throughput but increases the SQLite work time of a single round.
+      // Maximum number of metadata operations persisted per background drain round (also the global budget
+      // for that round's fair per-tenant drain). Raising it improves batch write throughput but increases the
+      // SQLite work time of a single round.
       "DrainBatchSize": 8000,
 
-      // Once the queue reaches this percentage, duplicate metadata writes for the same file start being
-      // merged more aggressively. Value range 1-100; lower merges earlier, higher stays closer to merging
-      // only under high pressure.
+      // Once the primary queue depth reaches this percentage of MaxQueueSize, writes for a file key that
+      // already has a coalesced secondary entry merge into that latest state. Value range 1-100; lower merges
+      // earlier, higher stays closer to merging only under high pressure.
       "SoftMergeThresholdPercent": 80,
 
       // Batch size for loading the active file index from SQLite at startup. Raising it shortens recovery
@@ -300,11 +308,20 @@ When `LocusOptions` or any child `Options` structure it references changes, upda
       // process crashes.
       "BalancedFlushWindow": "00:00:00.008",
 
-      // Maximum number of journal records the projector projects for a single tenant per round.
+      // Maximum number of journal records the projector projects for a single tenant per round. Must be
+      // greater than zero.
       "MaxRecordsPerTenantPerCycle": 1024,
 
-      // Maximum number of tenants the projector handles per round.
+      // Maximum number of tenants the projector handles per round. Must be greater than zero.
       "MaxTenantsPerCycle": 32,
+
+      // Maximum number of tenants projected concurrently within a single round. 1 (default) keeps the
+      // original sequential scheduling. Values greater than 1 opt into bounded cross-tenant concurrency
+      // so a tenant blocked by a synchronous call (for example SQLite) does not stall independent
+      // tenants; each tenant is still serialized by its own projection lock, and MaxTenantsPerCycle and
+      // MaxProjectionTimePerCycle still bound each round. Must be greater than zero; tenant scheduling
+      // rotates across rounds so later tenants are not starved.
+      "MaxConcurrentTenantProjections": 1,
 
       // How long to wait before the next projection round when the previous round still has work. Smaller
       // values catch up faster but wake the background CPU/IO more often.
@@ -313,8 +330,9 @@ When `LocusOptions` or any child `Options` structure it references changes, upda
       // How long to wait before the next check when there is currently no projectable work.
       "IdleCycleDelay": "00:00:03",
 
-      // Maximum time a single projection round may keep working. Used to prevent one busy tenant from
-      // occupying the projection loop for a long time.
+      // Maximum time a single projection round may keep working. Used in addition to
+      // MaxRecordsPerTenantPerCycle and MaxTenantsPerCycle to prevent one busy tenant from occupying the
+      // projection loop for a long time. Must be greater than zero.
       "MaxProjectionTimePerCycle": "00:00:05",
 
       // After the same batch of records fails this many times in a row, the projector replays them one by one

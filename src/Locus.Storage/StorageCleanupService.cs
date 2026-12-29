@@ -52,6 +52,7 @@ namespace Locus.Storage
         private readonly ConcurrentDictionary<string, ConcurrentQueue<string>> _orphanScanQueues;
         private readonly ConcurrentDictionary<string, SemaphoreSlim> _orphanScanLocks;
         private readonly ConcurrentDictionary<string, OrphanDirectoryScanState> _orphanDirectoryScanStates;
+        private readonly IOrphanPhysicalPathLookupStore? _orphanPhysicalPathLookup;
         private readonly SemaphoreSlim _volumeScanGate;
         private long _statusCleanupIterationCount;
         private long _statusCleanupIterationStopwatchTicks;
@@ -117,6 +118,14 @@ namespace Locus.Storage
             _orphanScanQueues = new ConcurrentDictionary<string, ConcurrentQueue<string>>();
             _orphanScanLocks = new ConcurrentDictionary<string, SemaphoreSlim>();
             _orphanDirectoryScanStates = new ConcurrentDictionary<string, OrphanDirectoryScanState>();
+            // Custom projection stores keep the page-scan fallback so their metadata remains the
+            // source of truth. The built-in store is backed by this repository, which can answer
+            // bounded indexed physical-path lookups directly.
+            _orphanPhysicalPathLookup =
+                (projectionStore == null || projectionStore is MetadataRepositoryQueueProjectionStore)
+                && metadataRepository is IOrphanPhysicalPathLookupStore physicalPathLookupStore
+                    ? physicalPathLookupStore
+                    : null;
             _volumeScanGate = new SemaphoreSlim(1, 1);
 
             if (string.IsNullOrWhiteSpace(metadataDirectory))
@@ -257,7 +266,7 @@ namespace Locus.Storage
                 {
                     if (_fileSystem.Directory.Exists(volume.MountPath))
                     {
-                        foreach (var subdirectory in _fileSystem.Directory.EnumerateDirectories(volume.MountPath))
+                        foreach (var subdirectory in EnumerateDirectoriesSafe(volume.MountPath, ct))
                         {
                             // Each subdirectory is a tenant root -- protect it from deletion.
                             // Pass shardingDepth so shard directories are also protected.
@@ -366,7 +375,7 @@ namespace Locus.Storage
 
                     var scanKey = GetOrphanScanKey(tenant.TenantId, volume.VolumeId);
                     var scanLock = _orphanScanLocks.GetOrAdd(scanKey, _ => new SemaphoreSlim(1, 1));
-                    if (knownPhysicalPaths == null)
+                    if (_orphanPhysicalPathLookup == null && knownPhysicalPaths == null)
                         knownPhysicalPaths = await BuildKnownPhysicalPathSetAsync(tenant.TenantId, ct).ConfigureAwait(false);
 
                     if (existenceCache == null && _orphanRebuildLookupCacheSize > 0)
@@ -400,11 +409,20 @@ namespace Locus.Storage
                                     break;
                                 }
 
+                                var batchLimit = Math.Min(remainingBudget, OrphanDirectoryScanBatchSize);
                                 var fileBatch = EnumerateOrphanScanBatch(
                                     directory,
                                     directoryScanState.ResumeAfterPath,
-                                    remainingBudget);
+                                    batchLimit,
+                                    ct);
                                 var directoryFullyScanned = !fileBatch.HasMore;
+
+                                var batchExistence = await ResolveBatchPhysicalPathExistenceAsync(
+                                    tenant.TenantId,
+                                    fileBatch.Entries,
+                                    knownPhysicalPaths,
+                                    existenceCache,
+                                    ct).ConfigureAwait(false);
 
                                 foreach (var fileEntry in fileBatch.Entries)
                                 {
@@ -415,38 +433,11 @@ namespace Locus.Storage
 
                                     var physicalPath = fileEntry.PhysicalPath;
                                     var normalizedPhysical = fileEntry.NormalizedPath;
-                                    var metadataExists = false;
-                                    if (normalizedPhysical != null)
-                                    {
-                                        if (existenceCache != null
-                                            && existenceCache.TryGetValue(normalizedPhysical, out var cachedExists))
-                                        {
-                                            metadataExists = cachedExists;
-                                        }
-                                        else
-                                        {
-                                            metadataExists = knownPhysicalPaths.Contains(normalizedPhysical);
-
-                                            if (existenceCache != null
-                                                && existenceCache.Count < _orphanRebuildLookupCacheSize)
-                                            {
-                                                existenceCache[normalizedPhysical] = metadataExists;
-                                            }
-                                        }
-                                    }
+                                    var metadataExists = batchExistence.TryGetValue(normalizedPhysical, out var resolvedExists)
+                                        && resolvedExists;
 
                                     if (metadataExists)
-                                    {
-                                        if (scannedThisRun >= _maxOrphanFilesPerRun)
-                                        {
-                                            directoryFullyScanned = false;
-                                            scanQueue.Enqueue(directory);
-                                            budgetReached = true;
-                                            break;
-                                        }
-
                                         continue;
-                                    }
 
                                     // Orphaned physical file -- reconstruct metadata and re-queue for processing.
                                     // DO NOT delete the file: it contains real data that was uploaded but whose
@@ -470,7 +461,14 @@ namespace Locus.Storage
                                             .ConfigureAwait(false);
                                         if (existingMetadata != null
                                             && PathsEqual(existingMetadata.PhysicalPath, metadata.PhysicalPath))
+                                        {
+                                            MarkPhysicalPathKnown(
+                                                normalizedPhysical,
+                                                batchExistence,
+                                                existenceCache,
+                                                knownPhysicalPaths);
                                             continue;
+                                        }
                                         if (existingMetadata != null
                                             && !PathsEqual(existingMetadata.PhysicalPath, metadata.PhysicalPath))
                                         {
@@ -479,17 +477,11 @@ namespace Locus.Storage
                                                 var correctedMetadata = CreatePathCorrectedMetadata(existingMetadata, metadata);
                                                 await _projectionStore.UpsertProjectedFileAsync(correctedMetadata, ct).ConfigureAwait(false);
 
-                                                if (normalizedPhysical != null && existenceCache != null)
-                                                {
-                                                    if (existenceCache.Count < _orphanRebuildLookupCacheSize
-                                                        || existenceCache.ContainsKey(normalizedPhysical))
-                                                    {
-                                                        existenceCache[normalizedPhysical] = true;
-                                                    }
-                                                }
-
-                                                if (normalizedPhysical != null)
-                                                    knownPhysicalPaths.Add(normalizedPhysical);
+                                                MarkPhysicalPathKnown(
+                                                    normalizedPhysical,
+                                                    batchExistence,
+                                                    existenceCache,
+                                                    knownPhysicalPaths);
 
                                                 _logger.LogInformation(
                                                     "Corrected metadata path casing for file key {FileKey} in tenant {TenantId}: {ExistingPath} -> {CorrectedPath}",
@@ -551,63 +543,59 @@ namespace Locus.Storage
                                             throw;
                                         }
 
-                                        if (normalizedPhysical != null && existenceCache != null)
-                                        {
-                                            if (existenceCache.Count < _orphanRebuildLookupCacheSize
-                                                || existenceCache.ContainsKey(normalizedPhysical))
-                                            {
-                                                existenceCache[normalizedPhysical] = true;
-                                            }
-                                        }
-
-                                        if (normalizedPhysical != null)
-                                            knownPhysicalPaths.Add(normalizedPhysical);
+                                        MarkPhysicalPathKnown(
+                                            normalizedPhysical,
+                                            batchExistence,
+                                            existenceCache,
+                                            knownPhysicalPaths);
 
                                         rebuiltCount++;
                                         _logger.LogInformation(
                                             "Rebuilt metadata and compensated quota for orphaned file: fileKey={FileKey}, tenant={TenantId}, path={PhysicalPath}",
                                             metadata.FileKey, metadata.TenantId, physicalPath);
                                     }
+                                    catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                                    {
+                                        throw;
+                                    }
                                     catch (Exception ex)
                                     {
                                         _logger.LogWarning(ex, "Failed to rebuild metadata for orphaned file {PhysicalPath}", physicalPath);
                                     }
-
-                                    if (scannedThisRun >= _maxOrphanFilesPerRun)
-                                    {
-                                        directoryFullyScanned = false;
-                                        scanQueue.Enqueue(directory);
-                                        budgetReached = true;
-                                        break;
-                                    }
-                                }
-
-                                if (!budgetReached && fileBatch.HasMore)
-                                {
-                                    directoryFullyScanned = false;
-                                    scanQueue.Enqueue(directory);
                                 }
 
                                 if (directoryFullyScanned)
+                                {
                                     ClearOrphanDirectoryScanState(scanKey, directory);
+                                    EnqueueOrphanSubdirectories(scanQueue, directory, ct);
+                                }
+                                else
+                                {
+                                    scanQueue.Enqueue(directory);
+                                }
+
+                                if (scannedThisRun >= _maxOrphanFilesPerRun)
+                                {
+                                    budgetReached = true;
+                                    break;
+                                }
+                            }
+                            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                            {
+                                throw;
                             }
                             catch (Exception ex)
                             {
                                 ClearOrphanDirectoryScanState(scanKey, directory);
                                 _logger.LogWarning(ex, "Failed to enumerate files in directory {DirectoryPath}", directory);
-                            }
 
-                            if (budgetReached)
-                                break;
+                                if (scannedThisRun >= _maxOrphanFilesPerRun)
+                                {
+                                    budgetReached = true;
+                                    break;
+                                }
 
-                            try
-                            {
-                                foreach (var subdirectory in _fileSystem.Directory.EnumerateDirectories(directory))
-                                    scanQueue.Enqueue(subdirectory);
-                            }
-                            catch (Exception ex)
-                            {
-                                _logger.LogWarning(ex, "Failed to enumerate subdirectories in directory {DirectoryPath}", directory);
+                                EnqueueOrphanSubdirectories(scanQueue, directory, ct);
                             }
                         }
 
@@ -2550,6 +2538,7 @@ namespace Locus.Storage
         private const int MaxCleanupRecursionDepth = 20;
 
         private static readonly TimeSpan VolumeScanWaitTimeout = TimeSpan.FromSeconds(30);
+        private const int OrphanDirectoryScanBatchSize = 500;
 
         /// <summary>
         /// Recursively removes junk files and empty directories, bottom-up.
@@ -2566,6 +2555,8 @@ namespace Locus.Storage
             int shardingDepth = 0,
             int depth = 0)
         {
+            ct.ThrowIfCancellationRequested();
+
             if (!_fileSystem.Directory.Exists(directoryPath))
                 return 0;
 
@@ -2581,11 +2572,25 @@ namespace Locus.Storage
 
             // 1. Process subdirectories first (bottom-up so parents can be emptied). A single
             // unreadable subtree must not abort the sweep for the rest of the volume.
-            foreach (var subdirectory in EnumerateDirectoriesSafe(directoryPath))
+            // Collect the immediate child names so the parent enumeration handle is closed before
+            // recursive processing deletes those children.
+            var subdirectories = new List<string>();
+            foreach (var subdirectory in EnumerateDirectoriesSafe(directoryPath, ct))
             {
+                ct.ThrowIfCancellationRequested();
+                subdirectories.Add(subdirectory);
+            }
+
+            foreach (var subdirectory in subdirectories)
+            {
+                ct.ThrowIfCancellationRequested();
                 try
                 {
                     removedCount += await CleanupJunkFilesRecursiveAsync(subdirectory, ct, isProtectedRoot: false, shardingDepth: shardingDepth, depth: depth + 1);
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    throw;
                 }
                 catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
                 {
@@ -2594,21 +2599,31 @@ namespace Locus.Storage
             }
 
             // 2. Delete junk files in the current directory.
-            foreach (var file in EnumerateFilesSafe(directoryPath))
+            // Only junk file names are retained, and enumeration is closed before deletion.
+            var junkFiles = new List<string>();
+            foreach (var file in EnumerateFilesSafe(directoryPath, ct))
             {
                 ct.ThrowIfCancellationRequested();
                 var fileName = _fileSystem.Path.GetFileName(file);
                 if (_ignoredFilenames.Contains(fileName))
+                    junkFiles.Add(file);
+            }
+
+            foreach (var file in junkFiles)
+            {
+                ct.ThrowIfCancellationRequested();
+                try
                 {
-                    try
-                    {
-                        _fileSystem.File.Delete(file);
-                        _logger.LogDebug("Deleted junk file: {FilePath}", file);
-                    }
-                    catch (Exception ex)
-                    {
-                        _logger.LogWarning(ex, "Failed to delete junk file {FilePath}", file);
-                    }
+                    _fileSystem.File.Delete(file);
+                    _logger.LogDebug("Deleted junk file: {FilePath}", file);
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogWarning(ex, "Failed to delete junk file {FilePath}", file);
                 }
             }
 
@@ -2617,13 +2632,18 @@ namespace Locus.Storage
             //    - shard directories (depth <= shardingDepth, where depth 0 = tenant root)
             //    Directory structure: {MountPath}/{TenantId(depth=0)}/{Shard0(depth=1)}/{Shard1(depth=2)}/...
             var isShardDirectory = depth <= shardingDepth;
-            if (!isProtectedRoot && !isShardDirectory && IsDirectoryEmpty(directoryPath))
+            if (!isProtectedRoot && !isShardDirectory && IsDirectoryEmpty(directoryPath, ct))
             {
+                ct.ThrowIfCancellationRequested();
                 try
                 {
                     _fileSystem.Directory.Delete(directoryPath);
                     removedCount++;
                     _logger.LogDebug("Deleted empty directory: {DirectoryPath}", directoryPath);
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    throw;
                 }
                 catch (Exception ex)
                 {
@@ -2634,44 +2654,122 @@ namespace Locus.Storage
             return removedCount;
         }
 
-        private IEnumerable<string> EnumerateDirectoriesSafe(string directoryPath)
+        private IEnumerable<string> EnumerateDirectoriesSafe(string directoryPath, CancellationToken ct)
         {
+            IEnumerator<string>? enumerator = null;
+            var enumerationFailed = false;
             try
             {
-                return _fileSystem.Directory.EnumerateDirectories(directoryPath).ToArray();
+                enumerator = _fileSystem.Directory.EnumerateDirectories(directoryPath).GetEnumerator();
             }
             catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
             {
                 _logger.LogWarning(ex, "Failed to enumerate directories under {DirectoryPath}; skipping the subtree", directoryPath);
-                return Array.Empty<string>();
+                enumerationFailed = true;
+            }
+
+            if (enumerationFailed || enumerator == null)
+                yield break;
+
+            try
+            {
+                while (true)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    var moveNextFailed = false;
+                    var hasNext = false;
+                    try
+                    {
+                        hasNext = enumerator.MoveNext();
+                    }
+                    catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+                    {
+                        _logger.LogWarning(ex, "Failed to enumerate directories under {DirectoryPath}; skipping the subtree", directoryPath);
+                        moveNextFailed = true;
+                    }
+
+                    if (moveNextFailed || !hasNext)
+                        yield break;
+
+                    yield return enumerator.Current;
+                }
+            }
+            finally
+            {
+                enumerator.Dispose();
             }
         }
 
-        private IEnumerable<string> EnumerateFilesSafe(string directoryPath)
+        private IEnumerable<string> EnumerateFilesSafe(string directoryPath, CancellationToken ct)
         {
+            IEnumerator<string>? enumerator = null;
+            var enumerationFailed = false;
             try
             {
-                return _fileSystem.Directory.EnumerateFiles(directoryPath).ToArray();
+                enumerator = _fileSystem.Directory.EnumerateFiles(directoryPath).GetEnumerator();
             }
             catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
             {
                 _logger.LogWarning(ex, "Failed to enumerate files under {DirectoryPath}; skipping the directory", directoryPath);
-                return Array.Empty<string>();
+                enumerationFailed = true;
+            }
+
+            if (enumerationFailed || enumerator == null)
+                yield break;
+
+            try
+            {
+                while (true)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    var moveNextFailed = false;
+                    var hasNext = false;
+                    try
+                    {
+                        hasNext = enumerator.MoveNext();
+                    }
+                    catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+                    {
+                        _logger.LogWarning(ex, "Failed to enumerate files under {DirectoryPath}; skipping the directory", directoryPath);
+                        moveNextFailed = true;
+                    }
+
+                    if (moveNextFailed || !hasNext)
+                        yield break;
+
+                    yield return enumerator.Current;
+                }
+            }
+            finally
+            {
+                enumerator.Dispose();
             }
         }
 
         /// <summary>
         /// Returns true when a directory contains no files and no subdirectories.
         /// </summary>
-        private bool IsDirectoryEmpty(string directoryPath)
+        private bool IsDirectoryEmpty(string directoryPath, CancellationToken ct)
         {
+            IEnumerator<string>? enumerator = null;
             try
             {
-                return !_fileSystem.Directory.EnumerateFileSystemEntries(directoryPath).Any();
+                ct.ThrowIfCancellationRequested();
+                enumerator = _fileSystem.Directory.EnumerateFileSystemEntries(directoryPath).GetEnumerator();
+                ct.ThrowIfCancellationRequested();
+                return !enumerator.MoveNext();
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
             }
             catch
             {
                 return false;
+            }
+            finally
+            {
+                enumerator?.Dispose();
             }
         }
 
@@ -2693,16 +2791,139 @@ namespace Locus.Storage
                 .ToArray();
         }
 
-        private OrphanScanBatch EnumerateOrphanScanBatch(string directory, string? resumeAfterPath, int maxEntries)
+        private async Task<Dictionary<string, bool>> ResolveBatchPhysicalPathExistenceAsync(
+            string tenantId,
+            IReadOnlyList<OrphanFileScanEntry> entries,
+            HashSet<string>? knownPhysicalPaths,
+            Dictionary<string, bool>? existenceCache,
+            CancellationToken ct)
+        {
+            var resolved = new Dictionary<string, bool>(_pathComparer);
+            if (entries.Count == 0)
+                return resolved;
+
+            var missingNormalizedPaths = new List<string>();
+            foreach (var entry in entries)
+            {
+                var normalizedPath = entry.NormalizedPath;
+                if (string.IsNullOrWhiteSpace(normalizedPath) || resolved.ContainsKey(normalizedPath))
+                    continue;
+
+                if (existenceCache != null && existenceCache.TryGetValue(normalizedPath, out var cachedExists))
+                {
+                    resolved[normalizedPath] = cachedExists;
+                    continue;
+                }
+
+                if (knownPhysicalPaths != null)
+                {
+                    var knownExists = knownPhysicalPaths.Contains(normalizedPath);
+                    resolved[normalizedPath] = knownExists;
+                    CachePhysicalPathExistence(normalizedPath, knownExists, existenceCache);
+                    continue;
+                }
+
+                missingNormalizedPaths.Add(normalizedPath);
+            }
+
+            if (missingNormalizedPaths.Count == 0)
+                return resolved;
+
+            if (_orphanPhysicalPathLookup == null)
+            {
+                foreach (var normalizedPath in missingNormalizedPaths)
+                {
+                    resolved[normalizedPath] = false;
+                    CachePhysicalPathExistence(normalizedPath, exists: false, existenceCache);
+                }
+
+                return resolved;
+            }
+
+            ct.ThrowIfCancellationRequested();
+            var knownPaths = await _orphanPhysicalPathLookup
+                .FindKnownPhysicalPathsAsync(tenantId, missingNormalizedPaths, ct)
+                .ConfigureAwait(false);
+            var knownPathSet = new HashSet<string>(knownPaths, _pathComparer);
+            foreach (var normalizedPath in missingNormalizedPaths)
+            {
+                var knownExists = knownPathSet.Contains(normalizedPath);
+                resolved[normalizedPath] = knownExists;
+                CachePhysicalPathExistence(normalizedPath, knownExists, existenceCache);
+            }
+
+            return resolved;
+        }
+
+        private void MarkPhysicalPathKnown(
+            string normalizedPhysicalPath,
+            IDictionary<string, bool> batchExistence,
+            Dictionary<string, bool>? existenceCache,
+            HashSet<string>? knownPhysicalPaths)
+        {
+            if (string.IsNullOrWhiteSpace(normalizedPhysicalPath))
+                return;
+
+            batchExistence[normalizedPhysicalPath] = true;
+            CachePhysicalPathExistence(normalizedPhysicalPath, exists: true, existenceCache);
+            knownPhysicalPaths?.Add(normalizedPhysicalPath);
+        }
+
+        private void CachePhysicalPathExistence(
+            string normalizedPhysicalPath,
+            bool exists,
+            Dictionary<string, bool>? existenceCache)
+        {
+            if (existenceCache == null)
+                return;
+
+            if (existenceCache.Count < _orphanRebuildLookupCacheSize
+                || existenceCache.ContainsKey(normalizedPhysicalPath))
+            {
+                existenceCache[normalizedPhysicalPath] = exists;
+            }
+        }
+
+        private void EnqueueOrphanSubdirectories(
+            ConcurrentQueue<string> scanQueue,
+            string directory,
+            CancellationToken ct)
+        {
+            try
+            {
+                foreach (var subdirectory in EnumerateDirectoriesSafe(directory, ct))
+                {
+                    ct.ThrowIfCancellationRequested();
+                    scanQueue.Enqueue(subdirectory);
+                }
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Failed to enumerate subdirectories in directory {DirectoryPath}", directory);
+            }
+        }
+
+        private OrphanScanBatch EnumerateOrphanScanBatch(
+            string directory,
+            string? resumeAfterPath,
+            int maxEntries,
+            CancellationToken ct)
         {
             if (maxEntries <= 0)
                 return new OrphanScanBatch(Array.Empty<OrphanFileScanEntry>(), hasMore: true);
 
-            var entries = new List<OrphanFileScanEntry>(maxEntries + 1);
-            var maxTrackedEntries = maxEntries + 1;
+            var limit = Math.Min(maxEntries, OrphanDirectoryScanBatchSize);
+            var capacity = limit + 1;
+            var heap = new OrphanFileScanEntry[capacity];
+            var heapCount = 0;
 
             foreach (var physicalPath in _fileSystem.Directory.EnumerateFiles(directory))
             {
+                ct.ThrowIfCancellationRequested();
                 var normalizedPath = NormalizePath(physicalPath) ?? physicalPath;
                 if (!string.IsNullOrWhiteSpace(resumeAfterPath)
                     && _pathComparer.Compare(normalizedPath, resumeAfterPath) <= 0)
@@ -2711,39 +2932,70 @@ namespace Locus.Storage
                 }
 
                 var candidate = new OrphanFileScanEntry(physicalPath, normalizedPath);
-                if (entries.Count == maxTrackedEntries
-                    && _pathComparer.Compare(candidate.NormalizedPath, entries[entries.Count - 1].NormalizedPath) >= 0)
+                if (heapCount < capacity)
                 {
+                    heap[heapCount] = candidate;
+                    SiftOrphanEntryUp(heap, heapCount);
+                    heapCount++;
                     continue;
                 }
 
-                var insertIndex = FindOrphanEntryInsertIndex(entries, candidate.NormalizedPath);
-                entries.Insert(insertIndex, candidate);
-                if (entries.Count > maxTrackedEntries)
-                    entries.RemoveAt(entries.Count - 1);
+                // The heap root is the largest of the smallest `capacity` entries seen so far.
+                if (_pathComparer.Compare(candidate.NormalizedPath, heap[0].NormalizedPath) >= 0)
+                    continue;
+
+                heap[0] = candidate;
+                SiftOrphanEntryDown(heap, heapCount, 0);
             }
 
-            var hasMore = entries.Count > maxEntries;
-            if (hasMore)
-                entries.RemoveAt(entries.Count - 1);
+            var hasMore = heapCount > limit;
+            var resultCount = hasMore ? limit : heapCount;
+            Array.Sort(heap, 0, heapCount, new OrphanEntryPathComparer(_pathComparer));
+            var entries = new OrphanFileScanEntry[resultCount];
+            Array.Copy(heap, entries, resultCount);
 
             return new OrphanScanBatch(entries, hasMore);
         }
 
-        private int FindOrphanEntryInsertIndex(IReadOnlyList<OrphanFileScanEntry> entries, string normalizedPath)
+        private void SiftOrphanEntryUp(OrphanFileScanEntry[] heap, int index)
         {
-            var low = 0;
-            var high = entries.Count;
-            while (low < high)
+            while (index > 0)
             {
-                var mid = low + ((high - low) / 2);
-                if (_pathComparer.Compare(entries[mid].NormalizedPath, normalizedPath) < 0)
-                    low = mid + 1;
-                else
-                    high = mid;
-            }
+                var parent = (index - 1) / 2;
+                if (_pathComparer.Compare(heap[index].NormalizedPath, heap[parent].NormalizedPath) <= 0)
+                    break;
 
-            return low;
+                var swap = heap[index];
+                heap[index] = heap[parent];
+                heap[parent] = swap;
+                index = parent;
+            }
+        }
+
+        private void SiftOrphanEntryDown(OrphanFileScanEntry[] heap, int count, int index)
+        {
+            while (true)
+            {
+                var left = (index * 2) + 1;
+                if (left >= count)
+                    break;
+
+                var right = left + 1;
+                var largest = left;
+                if (right < count
+                    && _pathComparer.Compare(heap[right].NormalizedPath, heap[left].NormalizedPath) > 0)
+                {
+                    largest = right;
+                }
+
+                if (_pathComparer.Compare(heap[largest].NormalizedPath, heap[index].NormalizedPath) <= 0)
+                    break;
+
+                var swap = heap[index];
+                heap[index] = heap[largest];
+                heap[largest] = swap;
+                index = largest;
+            }
         }
 
         private async Task<HashSet<string>> BuildKnownPhysicalPathSetAsync(string tenantId, CancellationToken ct)
@@ -2803,6 +3055,21 @@ namespace Locus.Storage
             public IReadOnlyList<OrphanFileScanEntry> Entries { get; }
 
             public bool HasMore { get; }
+        }
+
+        private sealed class OrphanEntryPathComparer : IComparer<OrphanFileScanEntry>
+        {
+            private readonly StringComparer _comparer;
+
+            public OrphanEntryPathComparer(StringComparer comparer)
+            {
+                _comparer = comparer;
+            }
+
+            public int Compare(OrphanFileScanEntry left, OrphanFileScanEntry right)
+            {
+                return _comparer.Compare(left.NormalizedPath, right.NormalizedPath);
+            }
         }
 
         private enum PhysicalFilePresence

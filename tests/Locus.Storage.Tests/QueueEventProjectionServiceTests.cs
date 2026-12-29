@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.IO.Abstractions;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Locus.Core.Abstractions;
@@ -1596,6 +1597,132 @@ namespace Locus.Storage.Tests
         }
 
         [Fact]
+        public async Task SnapshotTenantAsync_AllowsRebuildToRestorePendingCompletedAndDeleteRequestedWithoutJournalReplay()
+        {
+            var tenantQuotaManager = CreateTenantQuotaManager();
+            var directoryQuotaManager = CreateDirectoryQuotaManager();
+            var cleanupService = CreateCleanupService(tenantQuotaManager, directoryQuotaManager);
+            var journal = CreateJournal();
+
+            const string tenantId = "tenant-mixed-snapshot";
+            const string directoryPath = "/snapshot-mixed";
+            var createdAt = DateTime.UtcNow.AddMinutes(-10);
+
+            var files = new[]
+            {
+                new FileMetadata
+                {
+                    TenantId = tenantId,
+                    FileKey = "file-mixed-pending",
+                    VolumeId = "vol-001",
+                    PhysicalPath = Path.Combine(_volumeDirectory, tenantId, "snapshot-mixed", "pending.dcm"),
+                    DirectoryPath = directoryPath,
+                    FileSize = 3,
+                    CreatedAt = createdAt,
+                    Status = FileProcessingStatus.Pending,
+                    OriginalFileName = "pending.dcm",
+                    FileExtension = ".dcm"
+                },
+                new FileMetadata
+                {
+                    TenantId = tenantId,
+                    FileKey = "file-mixed-completed",
+                    VolumeId = "vol-001",
+                    PhysicalPath = Path.Combine(_volumeDirectory, tenantId, "snapshot-mixed", "completed.dcm"),
+                    DirectoryPath = directoryPath,
+                    FileSize = 3,
+                    CreatedAt = createdAt.AddSeconds(1),
+                    Status = FileProcessingStatus.Completed,
+                    CompletedAt = createdAt.AddSeconds(2),
+                    OriginalFileName = "completed.dcm",
+                    FileExtension = ".dcm"
+                },
+                new FileMetadata
+                {
+                    TenantId = tenantId,
+                    FileKey = "file-mixed-delete-requested",
+                    VolumeId = "vol-001",
+                    PhysicalPath = Path.Combine(_volumeDirectory, tenantId, "snapshot-mixed", "delete-requested.dcm"),
+                    DirectoryPath = directoryPath,
+                    FileSize = 3,
+                    CreatedAt = createdAt.AddSeconds(3),
+                    Status = FileProcessingStatus.DeleteRequested,
+                    CompletedAt = createdAt.AddSeconds(4),
+                    OriginalFileName = "delete-requested.dcm",
+                    FileExtension = ".dcm"
+                }
+            };
+
+            foreach (var file in files)
+            {
+                _fileSystem.Directory.CreateDirectory(Path.GetDirectoryName(file.PhysicalPath)!);
+                _fileSystem.File.WriteAllBytes(file.PhysicalPath, new byte[] { 1, 2, 3 });
+                await _metadataRepository.AddOrUpdateAsync(file, CancellationToken.None);
+            }
+
+            static string FormatStatuses(IEnumerable<FileMetadata> metadata)
+            {
+                return string.Join(
+                    ", ",
+                    metadata
+                        .OrderBy(item => item.FileKey, StringComparer.Ordinal)
+                        .Select(item => $"{item.FileKey}={item.Status}"));
+            }
+
+            var before = (await _metadataRepository.GetByTenantAsync(tenantId, CancellationToken.None)).ToList();
+            var beforeByKey = before.ToDictionary(item => item.FileKey, StringComparer.Ordinal);
+            var allPresentBefore = before.Count == 3
+                && files.All(file =>
+                    beforeByKey.TryGetValue(file.FileKey, out var actual)
+                    && actual.Status == file.Status
+                    && _fileSystem.File.Exists(file.PhysicalPath));
+            Assert.True(
+                allPresentBefore,
+                $"Expected all 3 rows and physical files before snapshot; actual count={before.Count}, statuses=[{FormatStatuses(before)}]");
+
+            var service = TrackDisposable(new QueueEventProjectionService(
+                journal,
+                _metadataRepository,
+                tenantQuotaManager,
+                directoryQuotaManager,
+                _fileSystem,
+                new QueueEventJournalOptions
+                {
+                    QueueDirectory = _queueDirectory,
+                    Enabled = true,
+                    EnableProjection = true,
+                    MaxRecordsPerTenantPerCycle = 16,
+                    MaxTenantsPerCycle = 4,
+                    BusyCycleDelay = TimeSpan.FromMilliseconds(10),
+                    IdleCycleDelay = TimeSpan.FromMilliseconds(10),
+                    MaxProjectionTimePerCycle = TimeSpan.FromSeconds(1)
+                },
+                new Mock<ILogger<QueueEventProjectionService>>().Object,
+                cleanupService));
+
+            var snapshotState = await service.SnapshotTenantAsync(tenantId, CancellationToken.None);
+
+            foreach (var file in files)
+                await _metadataRepository.RemoveAsync(tenantId, file.FileKey, CancellationToken.None);
+            await _quotaRepository.SetCurrentCountAsync(tenantId, tenantId, 0, CancellationToken.None);
+            await _quotaRepository.SetCurrentCountAsync(tenantId, directoryPath, 0, CancellationToken.None);
+
+            var rebuiltState = await service.RebuildTenantAsync(tenantId, CancellationToken.None);
+            var after = (await _metadataRepository.GetByTenantAsync(tenantId, CancellationToken.None)).ToList();
+            var afterByKey = after.ToDictionary(item => item.FileKey, StringComparer.Ordinal);
+            var allRestored = after.Count == 3
+                && files.All(file =>
+                    afterByKey.TryGetValue(file.FileKey, out var actual)
+                    && actual.Status == file.Status);
+
+            Assert.True(
+                allRestored,
+                $"Expected all 3 files restored; SnapshotFileCount={snapshotState.SnapshotFileCount}, " +
+                $"RebuiltSnapshotFileCount={rebuiltState.SnapshotFileCount}; " +
+                $"Before=[{FormatStatuses(before)}]; After=[{FormatStatuses(after)}]");
+        }
+
+        [Fact]
         public async Task SnapshotTenantAsync_UsesProjectionStoreAsSnapshotSource()
         {
             var tenantQuotaManager = CreateTenantQuotaManager();
@@ -1807,6 +1934,89 @@ namespace Locus.Storage.Tests
             Assert.Equal(FileProcessingStatus.Pending, rebuilt!.Status);
             Assert.Equal(1, await tenantQuotaManager.GetFileCountAsync(tenantId, CancellationToken.None));
             Assert.Equal(1, await directoryQuotaManager.GetFileCountAsync(tenantId, directoryPath, CancellationToken.None));
+        }
+
+        [Fact]
+        public async Task ReplayTenantAsync_WithSnapshotAndCompaction_RestoresDeleteRequested()
+        {
+            var tenantQuotaManager = CreateTenantQuotaManager();
+            var directoryQuotaManager = CreateDirectoryQuotaManager();
+            var cleanupService = CreateCleanupService(tenantQuotaManager, directoryQuotaManager);
+            var journal = CreateJournal();
+
+            const string tenantId = "tenant-010-delete-requested";
+            const string fileKey = "file-010-delete-requested";
+            const string directoryPath = "/compact-delete-requested";
+            var physicalPath = Path.Combine(_volumeDirectory, tenantId, "compact-delete-requested", "file-010-delete-requested.dcm");
+
+            _fileSystem.Directory.CreateDirectory(Path.GetDirectoryName(physicalPath)!);
+            _fileSystem.File.WriteAllBytes(physicalPath, new byte[] { 1, 0, 1, 0 });
+
+            await journal.AppendAsync(new QueueEventRecord
+            {
+                TenantId = tenantId,
+                FileKey = fileKey,
+                EventType = QueueEventType.Accepted,
+                OccurredAtUtc = DateTime.UtcNow,
+                VolumeId = "vol-001",
+                PhysicalPath = physicalPath,
+                DirectoryPath = directoryPath,
+                FileSize = 4,
+                Status = FileProcessingStatus.Pending
+            }, CancellationToken.None);
+
+            await journal.AppendAsync(new QueueEventRecord
+            {
+                TenantId = tenantId,
+                FileKey = fileKey,
+                EventType = QueueEventType.DeleteRequested,
+                OccurredAtUtc = DateTime.UtcNow,
+                VolumeId = "vol-001",
+                PhysicalPath = physicalPath,
+                DirectoryPath = directoryPath,
+                FileSize = 4,
+                Status = FileProcessingStatus.DeleteRequested
+            }, CancellationToken.None);
+
+            var service = TrackDisposable(new QueueEventProjectionService(
+                journal,
+                _metadataRepository,
+                tenantQuotaManager,
+                directoryQuotaManager,
+                _fileSystem,
+                new QueueEventJournalOptions
+                {
+                    QueueDirectory = _queueDirectory,
+                    Enabled = true,
+                    EnableProjection = true,
+                    EnableCompaction = true,
+                    MinBytesBeforeCompaction = 1,
+                    MaxRecordsPerTenantPerCycle = 16,
+                    MaxTenantsPerCycle = 4,
+                    BusyCycleDelay = TimeSpan.FromMilliseconds(10),
+                    IdleCycleDelay = TimeSpan.FromMilliseconds(10),
+                    MaxProjectionTimePerCycle = TimeSpan.FromSeconds(1)
+                },
+                new Mock<ILogger<QueueEventProjectionService>>().Object,
+                cleanupService));
+
+            var replayState = await service.ReplayTenantAsync(tenantId, CancellationToken.None);
+            var baseOffset = await journal.GetBaseOffsetAsync(tenantId, CancellationToken.None);
+            var beforeRebuild = await _metadataRepository.GetAsync(tenantId, fileKey, CancellationToken.None);
+
+            Assert.True(baseOffset > 0);
+            Assert.NotNull(beforeRebuild);
+            Assert.Equal(FileProcessingStatus.DeleteRequested, beforeRebuild!.Status);
+
+            var rebuiltState = await service.RebuildTenantAsync(tenantId, CancellationToken.None);
+            var rebuilt = await _metadataRepository.GetAsync(tenantId, fileKey, CancellationToken.None);
+
+            Assert.True(
+                rebuilt?.Status == FileProcessingStatus.DeleteRequested,
+                $"Expected DeleteRequested after rebuild; SnapshotFileCount={rebuiltState.SnapshotFileCount}, " +
+                $"CursorOffset={rebuiltState.CursorOffset}, BeforeStatus={beforeRebuild.Status}, " +
+                $"AfterStatus={rebuilt?.Status.ToString() ?? "null"}, " +
+                $"PhysicalFileExists={_fileSystem.File.Exists(physicalPath)}");
         }
 
         [Fact]

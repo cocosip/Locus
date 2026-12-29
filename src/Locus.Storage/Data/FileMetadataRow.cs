@@ -1,7 +1,5 @@
 using System;
-using System.Collections.Generic;
 using System.Globalization;
-using System.Text.Json;
 using Locus.Core.Models;
 
 namespace Locus.Storage.Data
@@ -36,15 +34,15 @@ namespace Locus.Storage.Data
         /// <summary>
         /// Converts this read DTO to the canonical domain model.
         /// </summary>
-        public FileMetadata ToFileMetadata()
+        public FileMetadata ToFileMetadata(MetadataStringPool? stringPool = null)
         {
-            return new FileMetadata
+            var metadata = new FileMetadata
             {
                 FileKey                  = file_key,
-                TenantId                 = tenant_id,
-                VolumeId                 = volume_id,
+                TenantId                 = Intern(stringPool, tenant_id)!,
+                VolumeId                 = Intern(stringPool, volume_id)!,
                 PhysicalPath             = physical_path,
-                DirectoryPath            = directory_path,
+                DirectoryPath            = Intern(stringPool, directory_path)!,
                 FileSize                 = file_size,
                 CreatedAt                = ParseDateTime(created_at),
                 Status                   = (FileProcessingStatus)status,
@@ -57,10 +55,18 @@ namespace Locus.Storage.Data
                 DeadLetteredAt          = ParseNullableDateTime(dead_lettered_at),
                 AvailableForProcessingAt = ParseNullableDateTime(available_for_processing_at),
                 OriginalFileName         = original_file_name,
-                FileExtension            = file_extension,
-                Metadata                 = DeserializeMetadata(metadata_json)
+                FileExtension            = Intern(stringPool, file_extension)
             };
+
+            // Keep metadata_json raw; it is only deserialized if Metadata is actually accessed.
+            if (!string.IsNullOrEmpty(metadata_json))
+                metadata.SetLazyMetadataJson(metadata_json);
+
+            return metadata;
         }
+
+        private static string? Intern(MetadataStringPool? stringPool, string? value)
+            => stringPool == null ? value : stringPool.Intern(value);
 
         private static DateTime ParseDateTime(string s)
         {
@@ -90,9 +96,5 @@ namespace Locus.Storage.Data
             return null;
         }
 
-        private static Dictionary<string, string>? DeserializeMetadata(string? json)
-            => string.IsNullOrEmpty(json)
-                ? null
-                : JsonSerializer.Deserialize<Dictionary<string, string>>(json!);
     }
 }

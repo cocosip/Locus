@@ -35,6 +35,8 @@ namespace Locus.Storage
         private readonly IQueueEventJournal? _queueEventJournal;
         private readonly bool _allowLegacyNonJournalMode;
         private readonly ILocusStatisticsRecorder _statisticsRecorder;
+        private readonly IImportOperationIndexStore? _importOperationIndexStore;
+        private readonly bool _usesDefaultProjectionStores;
 
         // Cache a writable-volume snapshot and refresh periodically.
         // Selection then uses power-of-two choices to avoid pinning traffic to one volume.
@@ -125,6 +127,12 @@ namespace Locus.Storage
 
             _projectionStore = projectionStore ?? new MetadataRepositoryQueueProjectionStore(metadataRepository);
             _projectionWriteStore = projectionWriteStore ?? new MetadataRepositoryQueueProjectionWriteStore(metadataRepository);
+            _usesDefaultProjectionStores =
+                _projectionStore is MetadataRepositoryQueueProjectionStore
+                && _projectionWriteStore is MetadataRepositoryQueueProjectionWriteStore;
+            _importOperationIndexStore = _usesDefaultProjectionStores
+                ? (IImportOperationIndexStore)metadataRepository
+                : projectionStore as IImportOperationIndexStore;
             _tenantQuotaManager = tenantQuotaManager ?? throw new ArgumentNullException(nameof(tenantQuotaManager));
             _directoryQuotaManager = directoryQuotaManager ?? throw new ArgumentNullException(nameof(directoryQuotaManager));
             _tenantManager = tenantManager ?? throw new ArgumentNullException(nameof(tenantManager));
@@ -277,6 +285,23 @@ namespace Locus.Storage
             await guard.WaitAsync(ct).ConfigureAwait(false);
             try
             {
+                if (_importOperationIndexStore != null)
+                {
+                    var indexedFileKey = await _importOperationIndexStore
+                        .FindImportOperationFileKeyAsync(tenant.TenantId, operationId, ct)
+                        .ConfigureAwait(false);
+                    if (indexedFileKey != null)
+                        return indexedFileKey;
+
+                    return await WriteFileCoreAsync(
+                        tenant,
+                        content,
+                        originalFileName,
+                        null,
+                        operationId,
+                        ct).ConfigureAwait(false);
+                }
+
                 var operationIndex = await GetImportOperationIndexAsync(tenant.TenantId, ct).ConfigureAwait(false);
                 if (operationIndex.TryGetValue(operationId, out var existingFileKey))
                     return existingFileKey;
@@ -329,7 +354,7 @@ namespace Locus.Storage
             await _tenantQuotaManager.IncrementFileCountAsync(tenant.TenantId, ct);
             tenantQuotaTicks += Stopwatch.GetTimestamp() - phaseStartedAt;
             var tenantQuotaIncremented = true;
-            var normalizedLogicalDirectoryPath = DirectoryPathNormalizer.Normalize(logicalDirectoryPath);
+            var normalizedLogicalDirectoryPath = string.Empty;
 
             string? physicalPath = null;
             IStorageVolume? volume = null;
@@ -337,12 +362,17 @@ namespace Locus.Storage
             bool directoryQuotaIncremented = false;
             bool acceptanceCompleted = false;
             CountingReadStream? countingStream = null;
-            var initialContentPosition = content.CanSeek ? content.Position : 0;
-            var expectedFileSize = content.CanSeek ? content.Length - content.Position : (long?)null;
-            StoragePoolMetrics.RecordWriteStarted(expectedFileSize);
 
             try
             {
+                normalizedLogicalDirectoryPath = DirectoryPathNormalizer.Normalize(logicalDirectoryPath);
+
+                // Stream position/length probing can throw for a custom seekable stream. Keep it
+                // inside the rollback scope so an already-reserved tenant quota is released.
+                var initialContentPosition = content.CanSeek ? content.Position : 0;
+                var expectedFileSize = content.CanSeek ? content.Length - content.Position : (long?)null;
+                StoragePoolMetrics.RecordWriteStarted(expectedFileSize);
+
                 // 4. Generate unique file key
                 var fileKey = GenerateFileKey();
 
@@ -870,7 +900,7 @@ namespace Locus.Storage
         /// <inheritdoc/>
         public async Task MarkAsCompletedAsync(FileProcessingLease lease, CancellationToken ct = default)
         {
-            ValidateLease(lease);
+            FileLeaseTransitions.ValidateLease(lease);
 
             // All release paths for the same key must be serialized. Otherwise a failed
             // release can return the file to Pending while a concurrent completed release
@@ -879,6 +909,19 @@ namespace Locus.Storage
             await releaseGuard.WaitAsync(ct);
             try
             {
+                if (TryGetDelegatedLeaseTransitions(out var transitionHandler))
+                {
+                    var delegatedCompletion = await transitionHandler
+                        .CompleteLeaseAsync(lease, _projectionWriteStore, ct)
+                        .ConfigureAwait(false);
+                    if (delegatedCompletion != null)
+                    {
+                        RecordStatistic("storage.file.completed.count", 1, delegatedCompletion.TenantId, delegatedCompletion.VolumeId);
+                    }
+
+                    return;
+                }
+
                 // Read current metadata before delegating so we can validate the active lease once.
                 var metadata = await _projectionStore.GetProjectedFileAsync(lease.TenantId, lease.FileKey, ct).ConfigureAwait(false);
                 if (metadata == null)
@@ -887,21 +930,18 @@ namespace Locus.Storage
                 if (QueueEventRecordFactory.IsCompletionCommittedStatus(metadata.Status))
                     return;
 
-                if (IsSameLeaseAlreadyReleased(metadata, lease.ProcessingStartTimeUtc))
+                if (FileLeaseTransitions.IsSameLeaseAlreadyReleased(metadata, lease.ProcessingStartTimeUtc))
                 {
                     await CompleteReleasedLeaseAsync(metadata, lease.ProcessingStartTimeUtc, ct).ConfigureAwait(false);
                     return;
                 }
 
-                if (metadata.Status != FileProcessingStatus.Processing
-                    || !metadata.ProcessingStartTime.HasValue
-                    || metadata.ProcessingStartTime.Value != lease.ProcessingStartTimeUtc)
+                if (!FileLeaseTransitions.MatchesProcessingLease(metadata, lease))
                 {
-                    throw new FileProcessingLeaseMismatchException(
+                    throw FileLeaseTransitions.CreateLeaseMismatchException(
                         lease.FileKey,
                         lease.ProcessingStartTimeUtc,
-                        metadata.Status == FileProcessingStatus.Processing ? metadata.ProcessingStartTime : null,
-                        metadata.Status);
+                        metadata);
                 }
 
                 await _fileScheduler.MarkAsCompletedAsync(lease, ct);
@@ -942,12 +982,20 @@ namespace Locus.Storage
         /// <inheritdoc/>
         public async Task MarkAsFailedAsync(FileProcessingLease lease, string errorMessage, CancellationToken ct = default)
         {
-            ValidateLease(lease);
+            FileLeaseTransitions.ValidateLease(lease);
 
             var releaseGuard = GetCompletionGuard(lease.FileKey);
             await releaseGuard.WaitAsync(ct);
             try
             {
+                if (TryGetDelegatedLeaseTransitions(out var transitionHandler))
+                {
+                    await transitionHandler
+                        .FailLeaseAsync(lease, errorMessage, ct)
+                        .ConfigureAwait(false);
+                    return;
+                }
+
                 var previousMetadata = ShouldAppendQueueEventsInStoragePool()
                     ? await _projectionStore.GetProjectedFileAsync(lease.TenantId, lease.FileKey, ct).ConfigureAwait(false)
                     : null;
@@ -955,14 +1003,13 @@ namespace Locus.Storage
                 if (previousMetadata != null
                     && QueueEventRecordFactory.IsCompletionCommittedStatus(previousMetadata.Status))
                 {
-                    if (IsSameLeaseAlreadyCompleted(previousMetadata, lease.ProcessingStartTimeUtc))
+                    if (FileLeaseTransitions.IsSameLeaseAlreadyCompleted(previousMetadata, lease.ProcessingStartTimeUtc))
                         return;
 
-                    throw new FileProcessingLeaseMismatchException(
+                    throw FileLeaseTransitions.CreateLeaseMismatchException(
                         lease.FileKey,
                         lease.ProcessingStartTimeUtc,
-                        null,
-                        previousMetadata.Status);
+                        previousMetadata);
                 }
 
                 // Delegate to file scheduler
@@ -1306,64 +1353,16 @@ namespace Locus.Storage
             };
         }
 
-        private static void ValidateLease(FileProcessingLease lease)
-        {
-            if (lease == null)
-                throw new ArgumentNullException(nameof(lease));
-
-            if (string.IsNullOrWhiteSpace(lease.TenantId))
-                throw new ArgumentException("TenantId cannot be empty", nameof(lease));
-
-            if (string.IsNullOrWhiteSpace(lease.FileKey))
-                throw new ArgumentException("File key cannot be empty", nameof(lease));
-        }
-
-        private static bool IsSameLeaseAlreadyReleased(FileMetadata metadata, DateTime processingStartTimeUtc)
-        {
-            if (metadata.ProcessingStartTime.HasValue)
-                return false;
-
-            if (metadata.Status == FileProcessingStatus.Pending)
-            {
-                if (!(metadata.LastFailedAt.HasValue
-                    || metadata.AvailableForProcessingAt.HasValue
-                    || !string.IsNullOrEmpty(metadata.LastError)))
-                {
-                    return false;
-                }
-
-                var releasedLeaseStart = QueueProjectionMetadataState.GetReleasedLeaseStartUtc(metadata);
-                return releasedLeaseStart.HasValue
-                    && releasedLeaseStart.Value == processingStartTimeUtc;
-            }
-
-            if (metadata.Status == FileProcessingStatus.PermanentlyFailed
-                || metadata.Status == FileProcessingStatus.DeadLettered)
-            {
-                var releasedLeaseStart = QueueProjectionMetadataState.GetReleasedLeaseStartUtc(metadata);
-                return releasedLeaseStart.HasValue
-                    && releasedLeaseStart.Value == processingStartTimeUtc;
-            }
-
-            return false;
-        }
-
         private async Task CompleteReleasedLeaseAsync(
             FileMetadata metadata,
             DateTime processingStartTimeUtc,
             CancellationToken ct)
         {
             var completedAtUtc = DateTime.UtcNow;
-            var completed = metadata.Clone();
-            completed.Status = FileProcessingStatus.Completed;
-            completed.ProcessingStartTime = null;
-            completed.CompletedAt = completedAtUtc;
-            completed.DeleteSucceededAt = null;
-            completed.DeadLetteredAt = null;
-            completed.AvailableForProcessingAt = null;
-            completed.LastError = null;
-            QueueProjectionMetadataState.ClearDeadLetterProjection(completed);
-            QueueProjectionMetadataState.MarkReleasedLease(completed, processingStartTimeUtc);
+            var completed = FileLeaseTransitions.CreateCompletedMetadata(
+                metadata,
+                processingStartTimeUtc,
+                completedAtUtc);
 
             await _projectionWriteStore.QueueProjectedFileAsync(completed, ct).ConfigureAwait(false);
 
@@ -1385,17 +1384,34 @@ namespace Locus.Storage
             }
         }
 
-        private static bool IsSameLeaseAlreadyCompleted(FileMetadata metadata, DateTime processingStartTimeUtc)
+        private bool TryGetDelegatedLeaseTransitions(out IFileSchedulerLeaseTransitionHandler handler)
         {
-            if (metadata.ProcessingStartTime.HasValue)
+            handler = null!;
+
+            if (_queueEventJournal == null)
                 return false;
 
-            if (!QueueEventRecordFactory.IsCompletionCommittedStatus(metadata.Status))
+            if (ShouldAppendQueueEventsInStoragePool())
                 return false;
 
-            var releasedLeaseStart = QueueProjectionMetadataState.GetReleasedLeaseStartUtc(metadata);
-            return releasedLeaseStart.HasValue
-                && releasedLeaseStart.Value == processingStartTimeUtc;
+            if (!(_fileScheduler is IFileSchedulerLeaseTransitionHandler candidate))
+                return false;
+
+            if (_usesDefaultProjectionStores)
+            {
+                if (!candidate.UsesDefaultProjectionStore)
+                    return false;
+            }
+            else if (!ReferenceEquals(candidate.ProjectionStore, _projectionStore))
+            {
+                return false;
+            }
+
+            if (!ReferenceEquals(candidate.QueueEventJournal, _queueEventJournal))
+                return false;
+
+            handler = candidate;
+            return true;
         }
 
         private async Task<bool> ApplyAcceptedTenantProjectionAsync(string tenantId, CancellationToken ct)

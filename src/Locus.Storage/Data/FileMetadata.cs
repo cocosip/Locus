@@ -1,4 +1,7 @@
 using System;
+using System.Collections.Generic;
+using System.Text.Json;
+using System.Threading;
 using Locus.Core.Models;
 
 namespace Locus.Storage.Data
@@ -8,6 +11,9 @@ namespace Locus.Storage.Data
     /// </summary>
     public class FileMetadata
     {
+        // Holds either the raw metadata JSON string (lazy), a materialized dictionary, or null.
+        private object? _metadata;
+
         /// <summary>
         /// Gets or sets the unique file key (identifier). Primary key in the database.
         /// </summary>
@@ -104,7 +110,37 @@ namespace Locus.Storage.Data
         /// <summary>
         /// Gets or sets additional metadata as key-value pairs.
         /// </summary>
-        public System.Collections.Generic.Dictionary<string, string>? Metadata { get; set; }
+        public Dictionary<string, string>? Metadata
+        {
+            get
+            {
+                while (true)
+                {
+                    var state = Volatile.Read(ref _metadata);
+                    if (state is Dictionary<string, string> metadata)
+                        return metadata;
+
+                    if (state is not string json)
+                        return null;
+
+                    var deserialized = JsonSerializer.Deserialize<Dictionary<string, string>>(json);
+
+                    // Publish the materialized dictionary only if this exact lazy JSON is still
+                    // current. If a concurrent setter won, reread and honor the winning value.
+                    if (ReferenceEquals(Interlocked.CompareExchange(ref _metadata, deserialized, json), json))
+                        return deserialized;
+                }
+            }
+            set => Volatile.Write(ref _metadata, value);
+        }
+
+        /// <summary>
+        /// Stores the raw metadata JSON without expanding it into a dictionary.
+        /// </summary>
+        internal void SetLazyMetadataJson(string? json)
+        {
+            Volatile.Write(ref _metadata, string.IsNullOrEmpty(json) ? null : json);
+        }
 
         /// <summary>
         /// Creates a shallow clone of this instance.
@@ -113,7 +149,7 @@ namespace Locus.Storage.Data
         /// </summary>
         public FileMetadata Clone()
         {
-            return new FileMetadata
+            var clone = new FileMetadata
             {
                 FileKey = FileKey,
                 TenantId = TenantId,
@@ -132,11 +168,21 @@ namespace Locus.Storage.Data
                 DeadLetteredAt = DeadLetteredAt,
                 AvailableForProcessingAt = AvailableForProcessingAt,
                 OriginalFileName = OriginalFileName,
-                FileExtension = FileExtension,
-                Metadata = Metadata != null
-                    ? new System.Collections.Generic.Dictionary<string, string>(Metadata)
-                    : null
+                FileExtension = FileExtension
             };
+
+            var state = Volatile.Read(ref _metadata);
+            if (state is Dictionary<string, string> metadata)
+            {
+                clone._metadata = new Dictionary<string, string>(metadata, metadata.Comparer);
+            }
+            else if (state is string json)
+            {
+                // The raw JSON string is immutable, so the clone can share it lazily.
+                clone._metadata = json;
+            }
+
+            return clone;
         }
     }
 }
