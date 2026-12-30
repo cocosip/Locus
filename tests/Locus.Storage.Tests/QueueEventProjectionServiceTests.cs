@@ -2375,9 +2375,23 @@ namespace Locus.Storage.Tests
             try
             {
                 await WaitUntilAsync(
-                    () => Task.FromResult(
-                        _fileSystem.File.Exists(deadLetterPath)
-                        && _fileSystem.File.ReadAllText(deadLetterPath).Contains("poison-file", StringComparison.Ordinal)),
+                    () =>
+                    {
+                        if (!_fileSystem.File.Exists(deadLetterPath))
+                            return Task.FromResult(false);
+
+                        try
+                        {
+                            return Task.FromResult(
+                                _fileSystem.File.ReadAllText(deadLetterPath).Contains("poison-file", StringComparison.Ordinal));
+                        }
+                        catch (IOException)
+                        {
+                            // The projector appends the dead-letter entry from its background loop;
+                            // a reader polling the file can briefly collide with that writer on Windows.
+                            return Task.FromResult(false);
+                        }
+                    },
                     TimeSpan.FromSeconds(10));
 
                 await WaitUntilAsync(
