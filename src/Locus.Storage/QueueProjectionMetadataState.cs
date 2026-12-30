@@ -12,6 +12,7 @@ namespace Locus.Storage
         private const string AcceptedProjectionAppliedKey = "queue.accepted_projection_applied";
         private const string DeadLetterProjectionAppliedKey = "queue.dead_letter_projection_applied";
         private const string ReleasedLeaseStartUtcKey = "queue.released_lease_start_utc";
+        internal const string ReservationOwnerKey = "queue.reservation_owner";
 
         public static bool IsAcceptedProjectionApplied(FileMetadata metadata)
         {
@@ -37,12 +38,15 @@ namespace Locus.Storage
                 && string.Equals(value, bool.FalseString, StringComparison.OrdinalIgnoreCase);
         }
 
-        public static void MarkAcceptedProjectionPending(FileMetadata metadata)
+        public static void MarkAcceptedProjectionPending(FileMetadata metadata, string? reservationOwner = null)
         {
             if (metadata == null)
                 throw new ArgumentNullException(nameof(metadata));
 
-            GetWritableMetadata(metadata)[AcceptedProjectionAppliedKey] = bool.FalseString;
+            var writable = GetWritableMetadata(metadata);
+            writable[AcceptedProjectionAppliedKey] = bool.FalseString;
+            if (reservationOwner != null)
+                writable[ReservationOwnerKey] = reservationOwner;
         }
 
         public static void MarkAcceptedProjectionApplied(FileMetadata metadata)
@@ -50,7 +54,9 @@ namespace Locus.Storage
             if (metadata == null)
                 throw new ArgumentNullException(nameof(metadata));
 
-            GetWritableMetadata(metadata)[AcceptedProjectionAppliedKey] = bool.TrueString;
+            var writable = GetWritableMetadata(metadata);
+            writable[AcceptedProjectionAppliedKey] = bool.TrueString;
+            writable.Remove(ReservationOwnerKey);
         }
 
         public static bool IsDeadLetterProjectionApplied(FileMetadata metadata)

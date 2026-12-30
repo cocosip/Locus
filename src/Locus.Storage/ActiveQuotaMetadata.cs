@@ -7,7 +7,12 @@ namespace Locus.Storage
     {
         public static bool CountsTowardActiveQuota(FileMetadata metadata)
         {
-            switch (metadata.Status)
+            return CountsTowardActiveQuota(metadata.Status);
+        }
+
+        public static bool CountsTowardActiveQuota(FileProcessingStatus status)
+        {
+            switch (status)
             {
                 case FileProcessingStatus.Pending:
                 case FileProcessingStatus.Processing:

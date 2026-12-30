@@ -52,6 +52,12 @@ dotnet run -c Release --project tests/Locus.Benchmarks --filter "Locus.Benchmark
 # Metadata cold-start memory validation (SQLite cold state never enters memory)
 dotnet run -c Release --project tests/Locus.Benchmarks -- metadata-cold-start-memory --cold 900000 --hot 100 --cold-query-limit 100
 
+# 10M cold-row validation with the default generated root (no --root)
+dotnet run -c Release --project tests/Locus.Benchmarks -- metadata-cold-start-memory --cold 10000000 --hot 100 --cold-query-limit 100 --projection-roundtrip
+
+# Same harness with opt-in projection snapshot/rebuild/state roundtrip
+dotnet run -c Release --project tests/Locus.Benchmarks -- metadata-cold-start-memory --cold 100000 --hot 100 --projection-roundtrip
+
 # Queue journal format benchmarks (JSONL vs. binary)
 dotnet run -c Release --project tests/Locus.Benchmarks --filter "Locus.Benchmarks.QueueLogSingleRecordBenchmarks*"
 dotnet run -c Release --project tests/Locus.Benchmarks --filter "Locus.Benchmarks.QueueLogBurstBenchmarks*"
@@ -78,6 +84,8 @@ pwsh ./tests/Locus.Benchmarks/build-phase14-benchmark-panel.ps1
 ```
 
 > **Note**: BenchmarkDotNet filters use the fully qualified name `namespace.typeName.methodName` and do not support `|` OR syntax. Only one class can be filtered at a time.
+
+The 10M cold-row command omits `--root`, so it creates a unique root under the system temp path and deletes it in `finally` unless `--keep` is set. Reserve temporary disk headroom there for the metadata and quota databases, WAL growth, snapshot files, and rebuild staging temp files. Run the command from the repository root in Windows PowerShell as written above.
 
 ### Running a specific benchmark method
 
@@ -437,3 +445,65 @@ By default the temporary metadata root is deleted in `finally`. The command exit
 and `2` on validation/runtime failure. It measures a single repository instance on the local
 temporary filesystem without BenchmarkDotNet statistical warmup, and does not simulate
 cross-process contention or custom statistics stores.
+
+### Metadata projection roundtrip (`--projection-roundtrip`)
+
+`metadata-cold-start-memory --projection-roundtrip` is opt-in; without the flag the command keeps
+its existing default behavior. After the existing cold-start checks pass, it exercises the built-in
+`QueueEventProjectionService` maintenance APIs with a real `FileQueueEventJournal` in a new unique
+directory under the system temp path:
+
+1. `SnapshotTenantAsync` writes a projection snapshot of the seeded tenant.
+2. When `--cold > 0`, the known cold row `cold-00000000` is removed through `MetadataRepository`
+   and checked to be gone from SQLite.
+3. `RebuildTenantAsync` restores the tenant projection from the snapshot and reconciles quotas
+   through a real `DirectoryQuotaRepositoryProjectionMaintenanceStore` (SQLite under
+   `<projectionRoot>/quota`, background flush disabled).
+4. `GetTenantStateAsync` is called 20 times.
+5. A fresh empty `MetadataRepository` (`<projectionRoot>/fresh-metadata`) and fresh empty
+   `DirectoryQuotaRepository` (`<projectionRoot>/fresh-quota`, background flush disabled) are created
+   with a new `QueueEventProjectionService` sharing the same journal and snapshot directory. Its
+   `RebuildTenantAsync` restores the same snapshot into the fresh repository and reconciles the fresh
+   quota store.
+
+It validates `QueueProjectionTenantState` fields (snapshot presence, snapshot file count, zero
+cursor/lag/sequence on the empty journal), SQLite total/hot/cold/completed counts, the restored
+cold file and its status, the repository hot-cache entry count, and the live `CurrentCount` of both
+the tenant row (`tenantId`) and the `/bench` directory row, repeating those repository, state, and
+quota validations for the fresh rebuild. The expected quota count is the hot
+dataset (`Pending`, `Processing`, `Failed`) plus cold rows in `Completed`, `DeleteRequested`,
+`PermanentlyFailed` (cold statuses cycle `ResolveColdStatus` 0..4, excluding `DeleteSucceeded` and
+`DeadLettered`); a missing quota row counts as zero. It prints per-phase elapsed times,
+`GC.GetTotalAllocatedBytes` deltas (including `FreshRebuildElapsedMs` and
+`FreshRebuildAllocatedBytes` around the fresh `RebuildTenantAsync`), snapshot file bytes, quota
+counts, repeated state-query timings, final counts, and process `PeakWorkingSet64`. The command
+exits `0` on PASS and `2` on failure.
+
+`--reuse-seeded` reuses an existing `--root` dataset instead of seeding again. It requires
+`--root`, `--keep`, and `--projection-roundtrip`, and it validates that the reused dataset still
+matches the requested `--cold` and `--hot` counts. The roundtrip mutates the trusted test database,
+so point `--root` only at an isolated generated benchmark directory, never at user data or another
+shared database. In this mode only the source `--root` directory is kept; the separate roundtrip
+temporary directory is removed even when `--keep` is set.
+
+Limitations:
+
+- Metadata-only: `ITenantQuotaManager` / `IDirectoryQuotaManager` remain loose mocks; only rebuild
+  quota reconciliation is exercised through the real quota maintenance store, so queue-driven
+  quota projection deltas and limit enforcement are not covered.
+- No physical data files are created or read: metadata paths are synthetic and the journal is
+  empty (no records are appended). Journal/snapshot/cursor/state files, the quota SQLite
+  databases, and the fresh metadata SQLite database (`<projectionRoot>/fresh-metadata`) are
+  written under the unique projection temp directory, which is removed in `finally` unless
+  `--keep` is set (and always removed under `--reuse-seeded`).
+- The background `QueueEventProjectionService.ExecuteAsync` loop is not started; maintenance is
+  invoked directly, so journal replay, compaction, automatic snapshots, and concurrency with the
+  projector cycle are out of scope.
+- The snapshot contains every tenant metadata row (hot and cold), so snapshot size and rebuild
+  cost grow with the total dataset; repeated `GetTenantStateAsync` calls reuse a cached snapshot
+  summary validated by file length and modification time instead of reading the whole file each
+  time, while a cold miss scans the snapshot tokens.
+- `GC.GetTotalAllocatedBytes` deltas and elapsed times include JSON serialization, SQLite and
+  async/runtime overhead for a single non-statistical run; `PeakWorkingSet64` is process-wide
+  and includes seeding, all earlier harness phases, and the still-open source repository during
+  the fresh rebuild.

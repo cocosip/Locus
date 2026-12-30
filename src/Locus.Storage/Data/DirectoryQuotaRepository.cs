@@ -17,11 +17,11 @@ namespace Locus.Storage.Data
 {
     /// <summary>
     /// Repository for directory quota storage using per-tenant SQLite with in-memory caching.
-    /// Hot path (TryIncrementAsync / DecrementAsync) is lock-free using CAS atomic counters.
+    /// Hot path (TryIncrementAsync / DecrementAsync) uses CAS atomic counters under a per-tenant counter barrier.
     /// SQLite writes are deferred via a Write-Behind timer (every 5 seconds) for performance.
     /// Thread-safe for concurrent access.
     /// </summary>
-    public class DirectoryQuotaRepository : IDisposable
+    public partial class DirectoryQuotaRepository : IDisposable
     {
         private readonly IFileSystem _fileSystem;
         private readonly ILogger<DirectoryQuotaRepository> _logger;
@@ -37,12 +37,13 @@ namespace Locus.Storage.Data
 
         // Per-tenant operation locks (used for config operations; NOT used in hot path)
         private readonly ConcurrentDictionary<string, SemaphoreSlim> _tenantLocks;
+        private readonly ConcurrentDictionary<string, ReaderWriterLockSlim> _counterBarriers;
         private static readonly AsyncLocal<HashSet<string>> _tenantLockBypass = new AsyncLocal<HashSet<string>>();
 
         // --- Write-Behind: atomic counters + background flush timer ---
 
         /// <summary>
-        /// Per-tenant atomic counter state for lock-free hot path.
+        /// Per-tenant atomic counter state for the hot path.
         /// Count is the authoritative live value; SQLite is updated asynchronously.
         /// </summary>
         private sealed class AtomicQuotaState
@@ -63,6 +64,7 @@ namespace Locus.Storage.Data
         private readonly ConcurrentDictionary<string, ConcurrentDictionary<string, AtomicQuotaState>> _atomicCounters;
         private readonly ConcurrentDictionary<string, ConcurrentDictionary<string, byte>> _dirtyDirectoryKeysByTenant;
         private readonly ConcurrentDictionary<string, byte> _dirtyTenants;
+        private readonly ConcurrentDictionary<string, long> _maintenanceGenerations;
         private readonly Timer? _flushTimer;
         private readonly bool _enableBackgroundFlush;
         private const int FlushIntervalMs = 5_000; // 5 seconds
@@ -96,9 +98,11 @@ namespace Locus.Storage.Data
             _databases = new ConcurrentDictionary<string, Lazy<SqliteConnection>>();
             _databaseLocks = new ConcurrentDictionary<string, object>();
             _tenantLocks = new ConcurrentDictionary<string, SemaphoreSlim>();
+            _counterBarriers = new ConcurrentDictionary<string, ReaderWriterLockSlim>(StringComparer.Ordinal);
             _atomicCounters = new ConcurrentDictionary<string, ConcurrentDictionary<string, AtomicQuotaState>>();
             _dirtyDirectoryKeysByTenant = new ConcurrentDictionary<string, ConcurrentDictionary<string, byte>>();
             _dirtyTenants = new ConcurrentDictionary<string, byte>();
+            _maintenanceGenerations = new ConcurrentDictionary<string, long>(StringComparer.Ordinal);
 
             // Ensure quota directory exists
             if (!_fileSystem.Directory.Exists(_quotaDirectory))
@@ -186,8 +190,8 @@ CREATE TABLE IF NOT EXISTS quotas (
 
                 _logger.LogDebug("Created/opened SQLite quota database for tenant {TenantId} at {Path}", tid, dbPath);
 
-                // Load all quotas into memory on first access
-                LoadQuotasForTenant(tid, conn);
+                // Quick read to detect corruption without eagerly loading every quota row.
+                ValidateQuotaDatabase(conn);
 
                 return conn;
             }
@@ -227,12 +231,12 @@ CREATE TABLE IF NOT EXISTS quotas (
                         dbPath,
                         "quota database");
 
-                    // Open fresh connection and reload quotas into the in-memory cache.
+                    // Open fresh connection and validate it without eager loading.
                     SqliteConnection? recoveredConn = null;
                     try
                     {
                         recoveredConn = OpenAndInitializeConnection(dbPath);
-                        LoadQuotasForTenant(tid, recoveredConn);
+                        ValidateQuotaDatabase(recoveredConn);
 
                         _logger.LogWarning(
                             "Quota database rebuilt for tenant {TenantId} during initialization.",
@@ -335,6 +339,13 @@ CREATE TABLE IF NOT EXISTS quotas (
             return _databaseLocks.GetOrAdd(tenantId, _ => new object());
         }
 
+        private ReaderWriterLockSlim GetCounterBarrier(string tenantId)
+        {
+            return _counterBarriers.GetOrAdd(
+                tenantId,
+                _ => new ReaderWriterLockSlim(LockRecursionPolicy.SupportsRecursion));
+        }
+
         private string GetDatabasePath(string tenantId)
         {
             return _fileSystem.Path.Combine(GetTenantDirectoryPath(tenantId), "quotas.db");
@@ -372,7 +383,15 @@ CREATE TABLE IF NOT EXISTS quotas (
 
                 using (var cmd = conn.CreateCommand())
                 {
-                    cmd.CommandText = _sqliteOptions.BuildPragmaSql();
+                    var pragmaSql = _sqliteOptions.BuildPragmaSql();
+                    if (string.Equals(_sqliteOptions.JournalMode, "OFF", StringComparison.OrdinalIgnoreCase))
+                    {
+                        // OFF cannot guarantee rollback on this connection; DELETE keeps quota
+                        // reconciliation transactions rollback-safe without mutating caller options.
+                        pragmaSql += "PRAGMA journal_mode=DELETE;";
+                    }
+
+                    cmd.CommandText = pragmaSql + "PRAGMA temp_store=FILE;";
                     cmd.ExecuteNonQuery();
                 }
 
@@ -396,26 +415,40 @@ CREATE TABLE IF NOT EXISTS quotas (
             }
         }
 
-        /// <summary>
-        /// Loads all quotas into memory for a tenant.
-        /// </summary>
-        private void LoadQuotasForTenant(string tenantId, SqliteConnection conn)
+        private static void ValidateQuotaDatabase(SqliteConnection conn)
         {
-            // buffered: false streams rows directly into the cache loop instead of loading
-            // the full result set into a List<T> first, reducing peak memory for tenants
-            // with many quota entries.
-            var rows = conn.Query<QuotaRow>("SELECT * FROM quotas", buffered: false);
-            var count = 0;
-            var cache = _quotaCache.GetOrAdd(tenantId, _ => new ConcurrentDictionary<string, DirectoryQuota>());
-            foreach (var row in rows)
-            {
-                var quota = row.ToDirectoryQuota();
-                cache[quota.DirectoryPath] = quota;
-                count++;
-            }
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "SELECT directory_path FROM quotas LIMIT 1;";
+            cmd.ExecuteScalar();
+        }
 
-            if (count > 0)
-                _logger.LogInformation("Loaded {Count} directory quotas for tenant {TenantId} into memory", count, tenantId);
+        private static QuotaRow? QueryQuotaRow(SqliteConnection conn, string directoryPath)
+        {
+            return conn.QuerySingleOrDefault<QuotaRow>(
+                "SELECT directory_path, current_count, max_count, enabled, last_updated, created_at FROM quotas WHERE directory_path = @dir LIMIT 1;",
+                new { dir = directoryPath });
+        }
+
+        /// <summary>
+        /// Returns the cached quota or lazily loads only the requested persisted row.
+        /// </summary>
+        private DirectoryQuota? GetOrLoadQuota(string tenantId, string directoryPath)
+        {
+            lock (GetDatabaseLock(tenantId))
+            {
+                var conn = GetDatabase(tenantId);
+                var cache = _quotaCache.GetOrAdd(tenantId, _ => new ConcurrentDictionary<string, DirectoryQuota>());
+                if (cache.TryGetValue(directoryPath, out var cached))
+                    return cached;
+
+                var row = QueryQuotaRow(conn, directoryPath);
+                if (row == null)
+                    return null;
+
+                var quota = row.ToDirectoryQuota();
+                cache[directoryPath] = quota;
+                return quota;
+            }
         }
 
         /// <summary>
@@ -423,7 +456,7 @@ CREATE TABLE IF NOT EXISTS quotas (
         /// </summary>
         private ConcurrentDictionary<string, DirectoryQuota> GetCache(string tenantId)
         {
-            // Ensure database is initialized (which also loads quotas)
+            // Ensure database is initialized.
             GetDatabase(tenantId);
             return _quotaCache.GetOrAdd(tenantId, _ => new ConcurrentDictionary<string, DirectoryQuota>());
         }
@@ -618,23 +651,22 @@ CREATE TABLE IF NOT EXISTS quotas (
         /// </summary>
         private DirectoryQuota GetOrCreateNoLock(string tenantId, string directoryPath)
         {
-            var cache = GetCache(tenantId);
+            var existing = GetOrLoadQuota(tenantId, directoryPath);
+            if (existing != null)
+                return existing;
 
-            return cache.GetOrAdd(directoryPath, path =>
+            var newQuota = new DirectoryQuota
             {
-                var newQuota = new DirectoryQuota
-                {
-                    DirectoryPath = path,
-                    CurrentCount = 0,
-                    MaxCount = 0, // 0 means no limit
-                    Enabled = true,
-                    CreatedAt = DateTime.UtcNow,
-                    LastUpdated = DateTime.UtcNow
-                };
+                DirectoryPath = directoryPath,
+                CurrentCount = 0,
+                MaxCount = 0, // 0 means no limit
+                Enabled = true,
+                CreatedAt = DateTime.UtcNow,
+                LastUpdated = DateTime.UtcNow
+            };
 
-                PersistQuotaWithRecoveryNoLock(tenantId, newQuota);
-                return newQuota;
-            });
+            PersistQuotaWithRecoveryNoLock(tenantId, newQuota);
+            return newQuota;
         }
 
         // -----------------------------------------------------------------
@@ -644,40 +676,47 @@ CREATE TABLE IF NOT EXISTS quotas (
         /// <summary>
         /// Gets or creates the <see cref="AtomicQuotaState"/> for a directory.
         /// Initializes Count / MaxCount / Enabled from the persisted cache on first access.
-        /// This is lock-free and safe for concurrent calls.
+        /// Guarded by the tenant counter barrier read lock and safe for concurrent calls.
         /// </summary>
         private AtomicQuotaState GetOrCreateAtomicState(string tenantId, string directoryPath)
         {
-            // Ensure the database is open and _quotaCache is populated.
-            // (No-op after first call per tenant due to Lazy.)
-            GetDatabase(tenantId);
+            var barrier = GetCounterBarrier(tenantId);
+            barrier.EnterReadLock();
+            try
+            {
+                return GetOrCreateAtomicStateCore(tenantId, directoryPath);
+            }
+            finally
+            {
+                barrier.ExitReadLock();
+            }
+        }
 
+        /// <summary>
+        /// Gets or creates the atomic counter state. Caller must hold the tenant counter barrier
+        /// in read mode.
+        /// </summary>
+        private AtomicQuotaState GetOrCreateAtomicStateCore(string tenantId, string directoryPath)
+        {
+            if (_atomicCounters.TryGetValue(tenantId, out var currentCounters)
+                && currentCounters.TryGetValue(directoryPath, out var existingState))
+            {
+                return existingState;
+            }
+
+            // Lazily load the persisted row (opening the database if needed). This may
+            // invalidate cached dictionaries on corruption recovery, so fetch them afterwards.
+            var quota = GetOrLoadQuota(tenantId, directoryPath);
             var tenantCounters = _atomicCounters.GetOrAdd(
                 tenantId,
                 _ => new ConcurrentDictionary<string, AtomicQuotaState>());
 
-            return tenantCounters.GetOrAdd(directoryPath, path =>
+            return tenantCounters.GetOrAdd(directoryPath, _ => new AtomicQuotaState
             {
-                // Initialize from the persisted cache so restarts pick up the last flushed count.
-                int initialCount = 0;
-                int maxCount = 0;
-                bool enabled = true;
-
-                if (_quotaCache.TryGetValue(tenantId, out var tenantCache)
-                    && tenantCache.TryGetValue(path, out var existing))
-                {
-                    initialCount = existing.CurrentCount;
-                    maxCount = existing.MaxCount;
-                    enabled = existing.Enabled;
-                }
-
-                return new AtomicQuotaState
-                {
-                    Count = initialCount,
-                    MaxCount = maxCount,
-                    Enabled = enabled,
-                    Dirty = false
-                };
+                Count = quota?.CurrentCount ?? 0,
+                MaxCount = quota?.MaxCount ?? 0,
+                Enabled = quota?.Enabled ?? true,
+                Dirty = false
             });
         }
 
@@ -769,98 +808,115 @@ CREATE TABLE IF NOT EXISTS quotas (
 
         private void FlushDirtyCountersForTenant(string tenantId)
         {
-            if (!_dirtyDirectoryKeysByTenant.TryGetValue(tenantId, out var dirtyDirectories))
+            if (!_dirtyDirectoryKeysByTenant.TryGetValue(tenantId, out _)
+                || !_atomicCounters.TryGetValue(tenantId, out _))
                 return;
 
-            if (!_atomicCounters.TryGetValue(tenantId, out var tenantCounters))
-                return;
-
-            var cache = _quotaCache.GetOrAdd(
-                tenantId,
-                _ => new ConcurrentDictionary<string, DirectoryQuota>());
-            var dirtySnapshots = new List<(string DirectoryPath, AtomicQuotaState State, DirectoryQuota Snapshot)>(dirtyDirectories.Count);
-            var nowUtc = DateTime.UtcNow;
-
-            foreach (var directoryPath in dirtyDirectories.Keys)
-            {
-                if (!dirtyDirectories.TryRemove(directoryPath, out _))
-                    continue;
-
-                if (!tenantCounters.TryGetValue(directoryPath, out var atomicState))
-                    continue;
-
-                if (!atomicState.Dirty)
-                    continue;
-
-                // Clear dirty BEFORE reading count so any concurrent increments that
-                // happen during the SQLite write will mark Dirty=true again and be
-                // captured in the next flush cycle.
-                atomicState.Dirty = false;
-                var count = Volatile.Read(ref atomicState.Count);
-
-                // Build a new immutable snapshot so concurrent readers never see a
-                // partially-updated object. Preserve CreatedAt from the existing cache
-                // entry if one exists; fall back to nowUtc for brand-new directories.
-                cache.TryGetValue(directoryPath, out var existing);
-                var snapshot = new DirectoryQuota
-                {
-                    DirectoryPath = directoryPath,
-                    CurrentCount  = count,
-                    MaxCount      = atomicState.MaxCount,
-                    Enabled       = atomicState.Enabled,
-                    CreatedAt     = existing?.CreatedAt ?? nowUtc,
-                    LastUpdated   = nowUtc
-                };
-                cache[directoryPath] = snapshot;
-                dirtySnapshots.Add((directoryPath, atomicState, snapshot));
-            }
-
-            if (dirtySnapshots.Count == 0)
-                return;
-
+            var barrier = GetCounterBarrier(tenantId);
+            barrier.EnterReadLock();
             try
             {
-                lock (GetDatabaseLock(tenantId))
+                List<(string DirectoryPath, AtomicQuotaState State, DirectoryQuota Snapshot)>? dirtySnapshots = null;
+                try
                 {
-                    var conn = GetDatabase(tenantId);
+                    lock (GetDatabaseLock(tenantId))
+                    {
+                        var conn = GetDatabase(tenantId);
+                        if (!_dirtyDirectoryKeysByTenant.TryGetValue(tenantId, out var dirtyDirectories)
+                            || !_atomicCounters.TryGetValue(tenantId, out var tenantCounters))
+                            return;
 
-                    using var txn = conn.BeginTransaction();
-                    try
+                        var cache = _quotaCache.GetOrAdd(
+                            tenantId,
+                            _ => new ConcurrentDictionary<string, DirectoryQuota>());
+                        dirtySnapshots = new List<(string DirectoryPath, AtomicQuotaState State, DirectoryQuota Snapshot)>(dirtyDirectories.Count);
+                        var nowUtc = DateTime.UtcNow;
+
+                        foreach (var directoryPath in dirtyDirectories.Keys)
+                        {
+                            if (!dirtyDirectories.TryRemove(directoryPath, out _))
+                                continue;
+
+                            if (!tenantCounters.TryGetValue(directoryPath, out var atomicState))
+                                continue;
+
+                            if (!atomicState.Dirty)
+                                continue;
+
+                            // Clear dirty BEFORE reading count so any concurrent increments that
+                            // happen during the SQLite write will mark Dirty=true again and be
+                            // captured in the next flush cycle.
+                            atomicState.Dirty = false;
+                            var count = Volatile.Read(ref atomicState.Count);
+
+                            // Build a new immutable snapshot so concurrent readers never see a
+                            // partially-updated object. Preserve CreatedAt from the existing cache
+                            // entry if one exists; fall back to nowUtc for brand-new directories.
+                            cache.TryGetValue(directoryPath, out var existing);
+                            var snapshot = new DirectoryQuota
+                            {
+                                DirectoryPath = directoryPath,
+                                CurrentCount  = count,
+                                MaxCount      = atomicState.MaxCount,
+                                Enabled       = atomicState.Enabled,
+                                CreatedAt     = existing?.CreatedAt ?? nowUtc,
+                                LastUpdated   = nowUtc
+                            };
+                            cache[directoryPath] = snapshot;
+                            dirtySnapshots.Add((directoryPath, atomicState, snapshot));
+                        }
+
+                        if (dirtySnapshots.Count == 0)
+                            return;
+
+                        using var txn = conn.BeginTransaction();
+                        try
+                        {
+                            foreach (var item in dirtySnapshots)
+                                UpsertQuota(conn, txn, item.Snapshot);
+
+                            txn.Commit();
+                        }
+                        catch
+                        {
+                            txn.Rollback();
+                            throw;
+                        }
+
+                        if (_sqliteOptions.CheckpointAfterBatch)
+                        {
+                            using var cmd = conn.CreateCommand();
+                            cmd.CommandText = "PRAGMA wal_checkpoint(PASSIVE);";
+                            cmd.ExecuteNonQuery();
+                        }
+                    }
+
+                    _logger.LogDebug(
+                        "Flushed {Count} dirty quota counters for tenant {TenantId} in a single transaction",
+                        dirtySnapshots.Count, tenantId);
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogError(ex,
+                        "Failed to flush dirty quota counters for tenant {TenantId}; will retry on next flush (Count={Count})",
+                        tenantId, dirtySnapshots?.Count ?? 0);
+
+                    if (dirtySnapshots != null)
                     {
                         foreach (var item in dirtySnapshots)
-                            UpsertQuota(conn, txn, item.Snapshot);
-
-                        txn.Commit();
-                    }
-                    catch
-                    {
-                        txn.Rollback();
-                        throw;
+                        {
+                            // Re-mark dirty so the next flush retries.
+                            MarkDirty(tenantId, item.DirectoryPath, item.State);
+                        }
                     }
 
-                    if (_sqliteOptions.CheckpointAfterBatch)
-                    {
-                        using var cmd = conn.CreateCommand();
-                        cmd.CommandText = "PRAGMA wal_checkpoint(PASSIVE);";
-                        cmd.ExecuteNonQuery();
-                    }
+                    if (_dirtyDirectoryKeysByTenant.TryGetValue(tenantId, out var remaining) && !remaining.IsEmpty)
+                        _dirtyTenants[tenantId] = 0;
                 }
-
-                _logger.LogDebug(
-                    "Flushed {Count} dirty quota counters for tenant {TenantId} in a single transaction",
-                    dirtySnapshots.Count, tenantId);
             }
-            catch (Exception ex)
+            finally
             {
-                _logger.LogError(ex,
-                    "Failed to flush dirty quota counters for tenant {TenantId}; will retry on next flush (Count={Count})",
-                    tenantId, dirtySnapshots.Count);
-
-                foreach (var item in dirtySnapshots)
-                {
-                    // Re-mark dirty so the next flush retries.
-                    MarkDirty(tenantId, item.DirectoryPath, item.State);
-                }
+                barrier.ExitReadLock();
             }
         }
 
@@ -896,15 +952,16 @@ ON CONFLICT(directory_path) DO UPDATE SET
             cmd.ExecuteNonQuery();
         }
 
-        private static void DeleteQuota(SqliteConnection conn, string directoryPath)
+        private static int DeleteQuota(SqliteConnection conn, string directoryPath)
         {
             using var txn = conn.BeginTransaction();
             using var cmd = conn.CreateCommand();
             cmd.Transaction = txn;
             cmd.CommandText = "DELETE FROM quotas WHERE directory_path = @dir;";
             cmd.Parameters.AddWithValue("@dir", directoryPath);
-            cmd.ExecuteNonQuery();
+            var deleted = cmd.ExecuteNonQuery();
             txn.Commit();
+            return deleted;
         }
 
         // Dapper read DTO for the quotas table
@@ -968,8 +1025,8 @@ ON CONFLICT(directory_path) DO UPDATE SET
         /// <summary>
         /// Gets a directory quota by path.
         /// Returns a snapshot with the live current count from the atomic state.
-        /// No lock needed: GetDatabase uses LazyThreadSafetyMode.ExecutionAndPublication
-        /// and _quotaCache is a ConcurrentDictionary (lock-free reads).
+        /// Warmed cache reads are lock-free; cache misses load the persisted row under the
+        /// tenant counter barrier read lock (and database lock).
         /// </summary>
         public Task<DirectoryQuota?> GetAsync(string tenantId, string directoryPath, CancellationToken ct = default)
         {
@@ -979,11 +1036,23 @@ ON CONFLICT(directory_path) DO UPDATE SET
             if (string.IsNullOrWhiteSpace(directoryPath))
                 throw new ArgumentException("Directory path cannot be empty", nameof(directoryPath));
 
-            var cache = GetCache(tenantId);
-            if (!cache.TryGetValue(directoryPath, out var quota))
-                return Task.FromResult<DirectoryQuota?>(null);
+            if (_quotaCache.TryGetValue(tenantId, out var cache)
+                && cache.TryGetValue(directoryPath, out var cached))
+            {
+                return Task.FromResult<DirectoryQuota?>(MergeWithLiveCount(tenantId, cached));
+            }
 
-            return Task.FromResult<DirectoryQuota?>(MergeWithLiveCount(tenantId, quota));
+            var barrier = GetCounterBarrier(tenantId);
+            barrier.EnterReadLock();
+            try
+            {
+                var quota = GetOrLoadQuota(tenantId, directoryPath);
+                return Task.FromResult<DirectoryQuota?>(quota == null ? null : MergeWithLiveCount(tenantId, quota));
+            }
+            finally
+            {
+                barrier.ExitReadLock();
+            }
         }
 
         /// <summary>
@@ -1098,7 +1167,7 @@ ON CONFLICT(directory_path) DO UPDATE SET
 
         /// <summary>
         /// Atomically increments the file count for a directory.
-        /// Lock-free hot path: uses CAS (compare-and-swap) on the atomic counter.
+        /// Barrier-guarded hot path: uses CAS (compare-and-swap) on the atomic counter.
         /// SQLite is updated asynchronously by the Write-Behind timer.
         /// Returns false if the increment would exceed the configured maximum count.
         /// </summary>
@@ -1110,52 +1179,61 @@ ON CONFLICT(directory_path) DO UPDATE SET
             if (string.IsNullOrWhiteSpace(directoryPath))
                 throw new ArgumentException("Directory path cannot be empty", nameof(directoryPath));
 
-            var state = GetOrCreateAtomicState(tenantId, directoryPath);
-
-            // Fast-path: no limit configured or quota disabled; always allow.
-            if (!state.Enabled || state.MaxCount == 0)
+            var barrier = GetCounterBarrier(tenantId);
+            barrier.EnterReadLock();
+            try
             {
-                Interlocked.Increment(ref state.Count);
-                MarkDirty(tenantId, directoryPath, state);
-                return Task.FromResult(true);
-            }
+                var state = GetOrCreateAtomicStateCore(tenantId, directoryPath);
 
-            // CAS check-and-increment: ensures no two threads can both read the same
-            // count and both succeed when the count is already at the limit.
-            SpinWait spin = default;
-            while (true)
-            {
-                int cur = Volatile.Read(ref state.Count);
-
-                if (cur >= state.MaxCount)
+                // Fast-path: no limit configured or quota disabled; always allow.
+                if (!state.Enabled || state.MaxCount == 0)
                 {
-                    // Log at Debug rather than Warning: quota rejection is normal business behaviour.
-                    // The caller (DirectoryQuotaManager) will throw DirectoryQuotaExceededException,
-                    // which is the correct place to surface the rejection at a higher log level.
-                    _logger.LogDebug(
-                        "Cannot increment directory {DirectoryPath} for tenant {TenantId}: limit {MaxCount} reached",
-                        directoryPath, tenantId, state.MaxCount);
-                    return Task.FromResult(false);
+                    Interlocked.Increment(ref state.Count);
+                    MarkDirty(tenantId, directoryPath, state);
+                    return Task.FromResult(true);
                 }
 
-                if (Interlocked.CompareExchange(ref state.Count, cur + 1, cur) == cur)
-                    break;
+                // CAS check-and-increment: ensures no two threads can both read the same
+                // count and both succeed when the count is already at the limit.
+                SpinWait spin = default;
+                while (true)
+                {
+                    int cur = Volatile.Read(ref state.Count);
 
-                spin.SpinOnce();
+                    if (cur >= state.MaxCount)
+                    {
+                        // Log at Debug rather than Warning: quota rejection is normal business behaviour.
+                        // The caller (DirectoryQuotaManager) will throw DirectoryQuotaExceededException,
+                        // which is the correct place to surface the rejection at a higher log level.
+                        _logger.LogDebug(
+                            "Cannot increment directory {DirectoryPath} for tenant {TenantId}: limit {MaxCount} reached",
+                            directoryPath, tenantId, state.MaxCount);
+                        return Task.FromResult(false);
+                    }
+
+                    if (Interlocked.CompareExchange(ref state.Count, cur + 1, cur) == cur)
+                        break;
+
+                    spin.SpinOnce();
+                }
+
+                MarkDirty(tenantId, directoryPath, state);
+
+                _logger.LogDebug(
+                    "Incremented count for directory {DirectoryPath}, Tenant: {TenantId}: {CurrentCount}/{MaxCount}",
+                    directoryPath, tenantId, Volatile.Read(ref state.Count), state.MaxCount);
+
+                return Task.FromResult(true);
             }
-
-            MarkDirty(tenantId, directoryPath, state);
-
-            _logger.LogDebug(
-                "Incremented count for directory {DirectoryPath}, Tenant: {TenantId}: {CurrentCount}/{MaxCount}",
-                directoryPath, tenantId, Volatile.Read(ref state.Count), state.MaxCount);
-
-            return Task.FromResult(true);
+            finally
+            {
+                barrier.ExitReadLock();
+            }
         }
 
         /// <summary>
         /// Atomically decrements the file count for a directory.
-        /// Lock-free hot path: uses CAS on the atomic counter.
+        /// Barrier-guarded hot path: uses CAS on the atomic counter.
         /// SQLite is updated asynchronously by the Write-Behind timer.
         /// </summary>
         public Task DecrementAsync(string tenantId, string directoryPath, CancellationToken ct = default)
@@ -1166,42 +1244,51 @@ ON CONFLICT(directory_path) DO UPDATE SET
             if (string.IsNullOrWhiteSpace(directoryPath))
                 throw new ArgumentException("Directory path cannot be empty", nameof(directoryPath));
 
-            var state = GetOrCreateAtomicState(tenantId, directoryPath);
-
-            // CAS decrement: don't go below 0.
-            SpinWait spin = default;
-            while (true)
+            var barrier = GetCounterBarrier(tenantId);
+            barrier.EnterReadLock();
+            try
             {
-                int cur = Volatile.Read(ref state.Count);
+                var state = GetOrCreateAtomicStateCore(tenantId, directoryPath);
 
-                if (cur <= 0)
+                // CAS decrement: don't go below 0.
+                SpinWait spin = default;
+                while (true)
                 {
-                    _logger.LogDebug(
-                        "Attempted to decrement count for directory {DirectoryPath}, Tenant: {TenantId} but count is already 0",
-                        directoryPath, tenantId);
-                    return Task.CompletedTask;
+                    int cur = Volatile.Read(ref state.Count);
+
+                    if (cur <= 0)
+                    {
+                        _logger.LogDebug(
+                            "Attempted to decrement count for directory {DirectoryPath}, Tenant: {TenantId} but count is already 0",
+                            directoryPath, tenantId);
+                        return Task.CompletedTask;
+                    }
+
+                    if (Interlocked.CompareExchange(ref state.Count, cur - 1, cur) == cur)
+                        break;
+
+                    spin.SpinOnce();
                 }
 
-                if (Interlocked.CompareExchange(ref state.Count, cur - 1, cur) == cur)
-                    break;
+                MarkDirty(tenantId, directoryPath, state);
 
-                spin.SpinOnce();
+                _logger.LogDebug(
+                    "Decremented count for directory {DirectoryPath}, Tenant: {TenantId}: {CurrentCount}/{MaxCount}",
+                    directoryPath, tenantId, Volatile.Read(ref state.Count), state.MaxCount);
+
+                return Task.CompletedTask;
             }
-
-            MarkDirty(tenantId, directoryPath, state);
-
-            _logger.LogDebug(
-                "Decremented count for directory {DirectoryPath}, Tenant: {TenantId}: {CurrentCount}/{MaxCount}",
-                directoryPath, tenantId, Volatile.Read(ref state.Count), state.MaxCount);
-
-            return Task.CompletedTask;
+            finally
+            {
+                barrier.ExitReadLock();
+            }
         }
 
         /// <summary>
         /// Unconditionally increments the file count for a directory, bypassing limit checks.
         /// Used only for compensation (rollback of a prior failed decrement) to restore
         /// an accurate counter without risk of spurious quota rejection.
-        /// Lock-free hot path: uses Interlocked.Increment on the atomic counter.
+        /// Barrier-guarded hot path: uses Interlocked.Increment on the atomic counter.
         /// SQLite is updated asynchronously by the Write-Behind timer.
         /// </summary>
         public Task ForceIncrementAsync(string tenantId, string directoryPath, CancellationToken ct = default)
@@ -1212,35 +1299,73 @@ ON CONFLICT(directory_path) DO UPDATE SET
             if (string.IsNullOrWhiteSpace(directoryPath))
                 throw new ArgumentException("Directory path cannot be empty", nameof(directoryPath));
 
-            var state = GetOrCreateAtomicState(tenantId, directoryPath);
+            var barrier = GetCounterBarrier(tenantId);
+            barrier.EnterReadLock();
+            try
+            {
+                var state = GetOrCreateAtomicStateCore(tenantId, directoryPath);
 
-            Interlocked.Increment(ref state.Count);
-            MarkDirty(tenantId, directoryPath, state);
+                Interlocked.Increment(ref state.Count);
+                MarkDirty(tenantId, directoryPath, state);
 
-            _logger.LogDebug(
-                "Force-incremented count for directory {DirectoryPath}, Tenant: {TenantId}: {CurrentCount}/{MaxCount}",
-                directoryPath, tenantId, Volatile.Read(ref state.Count), state.MaxCount);
+                _logger.LogDebug(
+                    "Force-incremented count for directory {DirectoryPath}, Tenant: {TenantId}: {CurrentCount}/{MaxCount}",
+                    directoryPath, tenantId, Volatile.Read(ref state.Count), state.MaxCount);
 
-            return Task.CompletedTask;
+                return Task.CompletedTask;
+            }
+            finally
+            {
+                barrier.ExitReadLock();
+            }
         }
 
         /// <summary>
         /// Gets all directory quotas for a tenant.
         /// Each entry's CurrentCount reflects the live atomic value.
-        /// No lock needed: GetDatabase uses LazyThreadSafetyMode.ExecutionAndPublication
-        /// and _quotaCache is a ConcurrentDictionary (lock-free reads).
+        /// Streams persisted rows and snapshots the warmed cache under the tenant database lock.
         /// </summary>
         public Task<IEnumerable<DirectoryQuota>> GetAllAsync(string tenantId, CancellationToken ct = default)
         {
             if (string.IsNullOrWhiteSpace(tenantId))
                 throw new ArgumentException("TenantId cannot be empty", nameof(tenantId));
 
-            var cache = GetCache(tenantId);
-            var result = new List<DirectoryQuota>(cache.Count);
+            ct.ThrowIfCancellationRequested();
 
-            foreach (var quota in cache.Values)
+            var result = new List<DirectoryQuota>();
+            lock (GetDatabaseLock(tenantId))
             {
-                result.Add(MergeWithLiveCount(tenantId, quota));
+                var conn = GetDatabase(tenantId);
+                Dictionary<string, DirectoryQuota>? cacheOnlyCandidates = null;
+                if (_quotaCache.TryGetValue(tenantId, out var cache) && !cache.IsEmpty)
+                {
+                    cacheOnlyCandidates = new Dictionary<string, DirectoryQuota>(cache.Count, StringComparer.Ordinal);
+                    foreach (var entry in cache)
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        cacheOnlyCandidates[entry.Key] = entry.Value;
+                    }
+                }
+
+                var rows = conn.Query<QuotaRow>(
+                    "SELECT directory_path, current_count, max_count, enabled, last_updated, created_at FROM quotas;",
+                    buffered: false);
+                foreach (var row in rows)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    var quota = row.ToDirectoryQuota();
+                    cacheOnlyCandidates?.Remove(quota.DirectoryPath);
+                    result.Add(MergeWithLiveCount(tenantId, quota));
+                }
+
+                if (cacheOnlyCandidates != null)
+                {
+                    foreach (var quota in cacheOnlyCandidates.Values)
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        result.Add(MergeWithLiveCount(tenantId, quota));
+                    }
+                }
             }
 
             return Task.FromResult<IEnumerable<DirectoryQuota>>(result);
@@ -1260,9 +1385,15 @@ ON CONFLICT(directory_path) DO UPDATE SET
             var tenantLock = await AcquireTenantLockIfNeededAsync(tenantId, ct);
             try
             {
-                // Remove from memory cache
-                var cache = GetCache(tenantId);
-                var removed = cache.TryRemove(directoryPath, out _);
+                bool removed;
+                lock (GetDatabaseLock(tenantId))
+                {
+                    var conn = GetDatabase(tenantId);
+                    var cache = _quotaCache.GetOrAdd(tenantId, _ => new ConcurrentDictionary<string, DirectoryQuota>());
+                    var removedFromCache = cache.TryRemove(directoryPath, out _);
+                    var removedFromDatabase = DeleteQuota(conn, directoryPath) > 0;
+                    removed = removedFromCache || removedFromDatabase;
+                }
 
                 if (removed)
                 {
@@ -1272,13 +1403,6 @@ ON CONFLICT(directory_path) DO UPDATE SET
 
                     if (_dirtyDirectoryKeysByTenant.TryGetValue(tenantId, out var dirtyDirectories))
                         dirtyDirectories.TryRemove(directoryPath, out _);
-
-                    // Remove from SQLite
-                    lock (GetDatabaseLock(tenantId))
-                    {
-                        var conn = GetDatabase(tenantId);
-                        DeleteQuota(conn, directoryPath);
-                    }
 
                     _logger.LogDebug("Removed quota for directory: {DirectoryPath}, Tenant: {TenantId}", directoryPath, tenantId);
                 }
@@ -1311,11 +1435,10 @@ ON CONFLICT(directory_path) DO UPDATE SET
                 // VACUUM requires exclusive write access to the database file.
                 // Repository connections use Pooling=False, so disposing the cached tenant
                 // connection releases the underlying file handle without disturbing other tenants.
+                // Flush before taking the database lock to keep barrier-before-database lock order.
+                FlushDirtyCountersForTenant(tenantId);
                 lock (GetDatabaseLock(tenantId))
                 {
-                    // Flush dirty counters first so no in-memory changes are lost.
-                    FlushDirtyCountersForTenant(tenantId);
-
                     // Step 1: evict the cached connection so GetDatabase rebuilds it afterwards.
                     _databases.TryRemove(tenantId, out var lazyConn);
                     if (lazyConn != null && lazyConn.IsValueCreated)
@@ -1430,6 +1553,19 @@ ON CONFLICT(directory_path) DO UPDATE SET
         /// corrupted database backup, or <c>null</c> if no database file existed.
         /// </returns>
         public Task<DatabaseRebuildLockHandle> BeginDatabaseRebuildAsync(string tenantId, CancellationToken ct = default)
+            => BeginDatabaseRebuildOrCountReconciliationAsync(tenantId, rebuildDatabase: true, ct);
+
+        /// <summary>
+        /// Acquires the exclusive tenant lock for a non-destructive quota count reconciliation.
+        /// Does not back up, delete, or reset database/cache state.
+        /// </summary>
+        internal Task<DatabaseRebuildLockHandle> BeginCountReconciliationAsync(string tenantId, CancellationToken ct)
+            => BeginDatabaseRebuildOrCountReconciliationAsync(tenantId, rebuildDatabase: false, ct);
+
+        private Task<DatabaseRebuildLockHandle> BeginDatabaseRebuildOrCountReconciliationAsync(
+            string tenantId,
+            bool rebuildDatabase,
+            CancellationToken ct)
         {
             if (string.IsNullOrWhiteSpace(tenantId))
                 throw new ArgumentException("TenantId cannot be empty", nameof(tenantId));
@@ -1448,12 +1584,13 @@ ON CONFLICT(directory_path) DO UPDATE SET
             // Setting it inside the async method would lose it across the await, leaving the
             // caller's follow-up operations blocked on the lock it already owns.
             AddTenantLockBypass(tenantId);
-            return BeginDatabaseRebuildCoreAsync(tenantId, tenantLock, ct);
+            return BeginDatabaseRebuildCoreAsync(tenantId, tenantLock, rebuildDatabase, ct);
         }
 
         private async Task<DatabaseRebuildLockHandle> BeginDatabaseRebuildCoreAsync(
             string tenantId,
             SemaphoreSlim tenantLock,
+            bool rebuildDatabase,
             CancellationToken ct)
         {
             // Acquire exclusive lock - this will block all operations for this tenant.
@@ -1464,8 +1601,17 @@ ON CONFLICT(directory_path) DO UPDATE SET
                 await tenantLock.WaitAsync(ct).ConfigureAwait(false);
                 acquired = true;
 
-                _logger.LogWarning("Beginning quota database rebuild for tenant {TenantId}. All operations will be BLOCKED.", tenantId);
-                var backupPath = RebuildDatabaseNoLock(tenantId);
+                string? backupPath = null;
+                if (rebuildDatabase)
+                {
+                    _logger.LogWarning("Beginning quota database rebuild for tenant {TenantId}. All operations will be BLOCKED.", tenantId);
+                    backupPath = RebuildDatabaseNoLock(tenantId);
+                }
+                else
+                {
+                    _logger.LogDebug("Acquired quota count reconciliation lock for tenant {TenantId}. Operations will be blocked.", tenantId);
+                }
+
                 return new DatabaseRebuildLockHandle(this, tenantId, backupPath, ownsLock: true);
             }
             catch
@@ -1490,9 +1636,19 @@ ON CONFLICT(directory_path) DO UPDATE SET
             if (_tenantLocks.TryGetValue(tenantId, out var tenantLock))
             {
                 RemoveTenantLockBypass(tenantId);
+                _maintenanceGenerations.AddOrUpdate(tenantId, 1L, static (_, generation) => generation + 1);
                 tenantLock.Release();
                 _logger.LogInformation("Quota database rebuild completed for tenant {TenantId}. Operations unblocked.", tenantId);
             }
+        }
+
+        /// <summary>
+        /// Gets the per-tenant maintenance generation. Bumped after each rebuild/reconciliation
+        /// completes so managers can refresh stale projected counts. Returns 0 when never bumped.
+        /// </summary>
+        internal long GetMaintenanceGeneration(string tenantId)
+        {
+            return _maintenanceGenerations.TryGetValue(tenantId, out var generation) ? generation : 0L;
         }
 
         /// <summary>
@@ -1570,6 +1726,19 @@ ON CONFLICT(directory_path) DO UPDATE SET
                 }
             }
             _tenantLocks.Clear();
+
+            foreach (var barrier in _counterBarriers.Values)
+            {
+                try
+                {
+                    barrier.Dispose();
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogError(ex, "Error disposing tenant counter barrier");
+                }
+            }
+            _counterBarriers.Clear();
 
             _logger.LogInformation("DirectoryQuotaRepository disposed");
         }

@@ -65,7 +65,7 @@ Background persistence and direct projection writes share a per-file operation o
 
 Write-behind admission has a global primary queue bounded by `MaxQueueSize` plus a secondary per-tenant coalesced map of latest state per file key. In addition to that separate global primary limit, all tenants' secondary coalesced maps share one global admission limit of `MaxQueueSize`; retries requeued into the secondary map can exceed that secondary admission limit. Once the primary queue depth reaches `SoftMergeThresholdPercent`, repeated writes for a key that already has a coalesced entry merge into that latest state. New-key callers can wait for admission before the in-memory cache is mutated. Failed SQLite batches are requeued through the coalesced map and retained for retry rather than dropped. Caller cancellation is honored before mutation; once the cache has changed, the resulting persistence operation is enqueued independently of the caller's cancellation token.
 
-Maintenance and read paths use targeted tenant drains: a drain flushes only the named tenant behind its per-tenant commit barrier and never scans, dequeues, or requeues another tenant's work. Cold-state writes, paged listings, snapshots, import-operation lookups, and orphan path checks use targeted drains. Snapshot capture and import-operation lookup fail closed by throwing when that tenant drain fails instead of reading stale SQLite state.
+A targeted drain waits for the named tenant's in-flight commit and flushes only that tenant's pending writes. Snapshot capture, offset and keyset paging, import-operation lookup, and SQLite lookups for unresolved orphan paths throw `InvalidOperationException` if the required drain fails. Cold-state writes still request an immediate drain and leave failed batches queued for retry. Each SQLite batch reuses its upsert and delete commands within one transaction.
 
 When the same projection batch reads, updates, or deletes a file again, it checks whether that file already has a newer concurrent operation; a batch's staged value cannot overwrite a newer lease. Rollback is decided by whether the batch's last operation still holds that file's state, and an old cold record in SQLite does not prevent hot state from being restored. Once a batch admits a concurrent state, the rollback baseline is updated accordingly. Checkpoint, statistics, or logging failures that occur after the SQL commit affect diagnostics only; they do not reorder committed operations or roll back memory.
 
@@ -387,7 +387,15 @@ In other words, the final deletion of permanently failed files is no longer a sp
 
 Each projection round is bounded by `MaxRecordsPerTenantPerCycle` (records per tenant), `MaxTenantsPerCycle`, and `MaxProjectionTimePerCycle`, with tenant scheduling rotating across rounds. `MaxConcurrentTenantProjections` defaults to `1`, which keeps sequential tenant projection; a value greater than `1` opts into bounded cross-tenant concurrency while each tenant is still serialized by its own projection lock.
 
-Snapshots include persisted cold rows as well as the hot in-memory overlay, so a rebuild can restore states such as `Completed` and `DeleteRequested` without journal replay. Snapshot capture drains only the target tenant and fails closed if that drain fails. Snapshot publication, projection rebuild clearing/restoration, and journal compaction are serialized per tenant by the tenant maintenance gate; snapshots are only published while holding that gate.
+Projection snapshots include persisted cold rows and the hot in-memory overlay after a targeted drain. With the built-in `MetadataRepositoryQueueProjectionStore`, capture drains only the target tenant and fails closed if the drain fails, then pins a private SQLite read transaction before releasing the projection gate.
+
+The streaming read follows indexed creation and `file_key` order and writes the same camelCase JSON. Built-in writes and the built-in streaming reader limit each file object to 16 MiB of UTF-8, with a 64 KiB framing allowance in the reader buffer. Rows must satisfy the snapshot validation rules below.
+
+Built-in snapshot writes hash the written bytes with SHA256 and register a same-process baseline for the active connection. Connection-local TEMP triggers opportunistically track original pre-change rows for changed keys, capped at 4096 rows or about 8 MiB. Fast rebuild rehashes the whole snapshot in O(snapshot bytes) and reconstructs only changed rows when the digest, connection, `main.data_version`, snapshot cursor, and tracked rows still match. It falls back to the full validated read after restart or in another process, an external `data_version` change, concurrent capture or baseline replacement, budget exhaustion, or digest mismatch.
+
+Built-in snapshot writes also summarize active directory counts only up to 4096 directories or 262144 normalized path characters. Quota reconciliation reuses that summary only when rebuild replays no journal record, otherwise it reads the full active grouping.
+
+Long reads can grow the WAL, and non-WAL configurations can see writer contention. Snapshot polling caches summaries by file length and modification time, while a cold lookup scans tokens. Full rebuild rereads and validates the snapshot. Snapshot publication, rebuild, and compaction remain serialized per tenant by the maintenance gate.
 
 ## 7. What SQLite Still Does Today
 
@@ -421,6 +429,14 @@ It is used for:
 - Directory-level limits
 - Current counts for tenant-level quotas
 - Global quota configuration
+
+For the built-in quota maintenance store, projection quota count reconciliation is non-destructive. It locks the tenant and updates counts in place without deleting or backing up `quotas.db`, preserving configured and disabled quota entries while removing stale default rows. This is separate from the explicit destructive `quotas.db` backup and rebuild, which does not recover previous configured limits from the backup.
+
+Built-in tenant and directory quota managers reload their cached projected counts from the repository on next use after a maintenance generation change. A removed entry reads as zero. Reservations remain intact. Pending accepted-projection rows carry the built-in tenant quota manager's reservation owner tag, so a successful staged projection rebuild releases only matching same-manager reservation counts. Other reservations are retained.
+
+For high-cardinality directory sets, quota maintenance groups active rows in SQLite with `PRAGMA temp_store=FILE`, merges normalized aliases in a TEMP aggregate, and applies merges, resets, and stale-row deletion in one bulk transaction. `DirectoryQuotaRepository` opens without loading all quota rows and fetches persisted rows lazily on a cache miss. Full quota listings and managers that touch many directories still scale with quota row cardinality.
+
+For the quota repository only, connection initialization validates the configured SQLite options and then overrides `JournalMode=OFF` (case-insensitive) with `PRAGMA journal_mode=DELETE` before setting `temp_store=FILE`, so quota reconciliation transactions retain rollback behavior. The caller's `SqliteOptions` instance is not mutated, and other journal modes pass through unchanged. Metadata projection rebuild's private staging connection already uses `DELETE` for `OFF`. Durability still depends on the remaining settings: `SynchronousMode=OFF` (or a low numeric synchronous level) and memory journals (`JournalMode=MEMORY`, or `OFF` on connections outside this override) can lose committed or uncommitted transactions on a crash or process failure, so use them only where crash durability is acceptable.
 
 ### Conclusion
 
@@ -563,21 +579,46 @@ At application startup, `DatabaseHealthCheckService` will:
 
 ## metadata.db Rebuild Order
 
-When a tenant's `metadata.db` is corrupted, the recovery order is as follows:
+When a tenant's `metadata.db` is corrupted, `DatabaseRecoveryService` uses the following order:
 
-1. Acquire that tenant's rebuild/maintenance lock
-2. Back up the corrupted database file
-3. Validate any snapshot and try to recover the metadata from snapshot + `queue.log` replay
-4. If queue-based recovery is not sufficient:
+1. For the built-in projection store (`QueueEventProjectionService` with `SupportsStagedRebuild`), try the staged queue projection rebuild first. This path runs without a preemptive backup or clearing of the healthy database.
+   - Exceptions from the staged path are reported as a failed rebuild result and do not fall back to destructive recovery.
+   - If the staged rebuild succeeds with zero records while physical files still exist, continue to the exclusive backup and physical-scan path below.
+2. Acquire that tenant's exclusive rebuild/maintenance lock
+3. Back up the corrupted database file
+4. For non-staged paths, validate any snapshot and try to recover the metadata from snapshot + `queue.log` replay
+5. If queue-based recovery is not sufficient (including a staged rebuild that produced zero records while physical files exist):
    - Fall back to scanning physical files
    - Reconstruct the metadata
    - Restore all states uniformly as `Pending`
 
+Other stores (custom `IQueueProjectionStore` implementations or legacy recovery paths) keep the existing exclusive backup, legacy queue recovery, and physical-scan order. Initialization-time corruption recovery in `MetadataRepository` is separate from this recovery order.
+
+The staged, non-destructive metadata rebuild, snapshot validation, and reservation-settlement guarantees in this document apply only to the built-in store and built-in quota repository and manager path. Non-destructive quota count reconciliation that preserves existing configuration also applies only to the built-in maintenance path. Custom implementations keep their own locking, backup, validation, reconciliation, and failure semantics and are not promised these guarantees.
+
 ### Projection Snapshot Validation and Rebuild
 
-Before rebuilding, the service validates the snapshot again and refuses to clear the existing projection if anything is invalid. A snapshot must contain the required `cursorOffset` and `files` fields, have a non-null `files` array, and match the target `tenantId`. Its `cursorOffset` must be within the current journal range `[base offset, tail offset]`. Every row must be non-null with a non-empty `fileKey` and the same `tenantId`, and no `fileKey` may appear twice. Snapshot load/validation failures leave existing metadata rows untouched.
+The service checks that the snapshot matches the target `tenantId`, contains a non-null `files` array, and has a `cursorOffset` within the captured journal range `[base offset, tail offset]`. Each row must be a non-null object that explicitly includes `fileKey`, `tenantId`, `volumeId`, `physicalPath`, `directoryPath`, `createdAt`, `status`, and `fileSize`: the five string fields must be non-blank, `createdAt` must be non-default, `status` must be a defined `FileProcessingStatus`, and `fileSize` must be nonnegative. Each row must match the target tenant and have a unique `fileKey`. Built-in writes and the built-in streaming reader enforce the same row shape and a 16 MiB UTF-8 limit per file object; the reader buffer adds a 64 KiB framing allowance. A compacted journal with base offset greater than zero requires a snapshot. Custom `IQueueProjectionStore` implementations retain the legacy materialized clear-then-restore path and validate the snapshot before clearing.
 
-If the journal has been compacted (its base offset is greater than zero), a snapshot is required; a missing snapshot is rejected before any existing rows are cleared. After validation, the tenant projection is cleared, the snapshot rows (including cold rows) are restored, and the journal is replayed from the snapshot cursor. Snapshot publication is only performed under the per-tenant maintenance gate, which serializes it with rebuild clearing/restoration and compaction.
+For the built-in store, rebuild streams the snapshot into a connection-local file-backed SQLite TEMP table and validates rows as they are streamed. Validation completes before publish, not before staging. Rebuild applies indexed deduplication, replays the journal to the captured tail, and publishes changed rows through one main database transaction. When a valid incremental baseline is available, rebuild instead rehashes the entire snapshot JSON against the stored digest, stages only the tracked baseline keys plus replay keys, and skips streaming the full snapshot.
+
+Before taking the publish or write locks, the built-in diff computes changed row IDs in file-backed `temp.projection_remove` and `temp.projection_insert` tables. On a baseline hit, this diff only visits keys tracked by the baseline and keys touched by replay. The full validated streaming TEMP fallback still scans staged and live rows, except when the live target table is empty (the empty-target shortcut inserts all staged rows without diff scans). Publication checks for outstanding tenant persistence, verifies that the repository's active metadata connection is still the original connection, and aborts on a detected journal range change. Inside the main database transaction, the publish guard verifies that `PRAGMA main.data_version` matches the value captured when staging began. Snapshot load or validation failures leave existing rows untouched.
+
+After a successful commit it refreshes hot scheduling state, then reconciles quota and persists the cursor. With the built-in store, the publish transaction also writes a single-row `projection_pending` record in `metadata.db` in the same transaction as the files, storing the completion id and payload. Completion then acknowledges that row by id before settling transient rebuilt reservation counts. Recovery retries pending completion on startup and before later projection or maintenance operations, including tenant state reads, replay, snapshot capture, rebuild, and compaction; these operations can write reconciled quota counts and the cursor.
+
+Reconciliation uses an explicitly configured quota maintenance store or cleanup service. If neither is configured, a manually constructed service can infer the built-in maintenance store when both built-in quota managers share the same built-in repository. Without an explicit store or cleanup service, staged rebuild falls back to managers that implement the quota reconciliation interfaces (`SetFileCountAsync`). If neither manager implements them, quota counts are not reconciled. Custom reconciliation managers with no maintenance store can only set counts for active directories. They cannot enumerate obsolete directories to clear or remove stale entries.
+
+The built-in active quota count excludes `DeadLettered` and `DeleteSucceeded` and uses either the optional bounded directory summary captured with the snapshot (only when no journal records were replayed and the summary stayed within its bounds) or a SQLite `GROUP BY` over `status` and `directory_path` from a pinned view opened after the database commit, streamed into a file-backed TEMP table. These resources are not atomic with one another, so a post-commit failure is normally recovered by the pending completion on startup or before the next operation rather than requiring a blanket manual rerun. `DatabaseRecoveryService` attempts this staged path for the built-in store before destructive fallback, reports thrown errors as a failed result, and falls back to the exclusive backup plus physical scan as `Pending` when a successful rebuild yields zero records while physical files exist.
+
+For the built-in store, a missing snapshot with no replayed journal records is rejected as `InvalidOperationException` when existing projection rows are present, even when empty journal batches (including blank/advancing logs) advance the offset; existing rows are preserved and no publication, cursor, or quota change occurs. A valid snapshot with an empty `files` array is authoritative and clears existing rows.
+
+Quota data, cursor files, journal state, and snapshots remain separate resources, so pending completion recovery is eventual and not atomic across them. The per-tenant gates provide no cross-process guarantees, and older binaries ignore `projection_pending` and cannot finish that pending completion.
+
+**Resource planning**
+
+- Memory limits vary by path. Active metadata caches stay proportional to hot rows. The built-in staged path keeps large intermediates in file-backed TEMP tables and streams rows, with bounded extras (a fixed snapshot-digest buffer, capped baseline undo tracking, and an optional directory summary that is dropped beyond its bounds). `GetAllAsync`, custom store or manager paths, and custom quota reconciliation can materialize row lists, directory dictionaries, or all tracked keys in memory proportional to row and directory counts.
+- Recovery needs temp disk space for snapshot staging rows plus the change and quota aggregation tables, along with space for the largest row, WAL growth, and journal headroom for long reads and staged rebuilds. Full-fallback rebuild diff and quota aggregation still scan rows at cost proportional to row count and directory cardinality.
+- Prefer a quiet maintenance window. The per-tenant maintenance gate serializes maintenance operations within a single process only and provides no cross-process or distributed exclusion.
 
 ### The Significance of queue-based Recovery
 
@@ -585,16 +626,16 @@ If the durable queue is complete, the metadata projection can be rebuilt directl
 
 ## quotas.db Rebuild Order
 
-When a tenant's `quotas.db` is corrupted, the recovery order is as follows:
+When a tenant's `quotas.db` is corrupted, `DatabaseRecoveryService` uses the following order:
 
-1. Acquire that tenant's exclusive rebuild lock
-2. Back up the corrupted database file
-3. First aggregate directory and tenant counts from the current metadata projection
-4. If the metadata is empty and the queue is available:
-   - First try to recover the metadata through the queue
-5. If the metadata is still unavailable:
-   - Fall back to scanning physical directories and counting files
-6. If quota drift needs to be repaired, quota reconciliation can be run explicitly during a maintenance window
+1. Preflight projected metadata before taking the quota rebuild lock or backing up `quotas.db`. If a queue projection maintenance service is available and the metadata projection is empty, try rebuilding that projection from snapshot/journal first. That projection rebuild can itself reconcile quota counts. A preflight failure fails quota recovery before entering the exclusive `quotas.db` backup step.
+2. Acquire that tenant's exclusive quota rebuild lock and back up the corrupted database file.
+3. Aggregate tenant and directory counts from the current metadata projection, counting only active statuses and excluding `DeadLettered` and `DeleteSucceeded`. A non-empty projection containing only inactive rows is valid and writes zero counts without scanning physical files.
+4. If the metadata projection is empty and physical files exist, fall back to scanning physical directories and counting files. If both metadata and physical files are empty, succeed with zero counts.
+5. Write rebuilt counts into the new database. This explicit destructive backup and rebuild does not recover previous configured limits from the backup. Only non-destructive projection quota reconciliation preserves existing configured and disabled entries and removes stale default rows. After a successful metadata-based rebuild, release the quota rebuild lock before invoking the optional cleanup service reconciliation callback. Callback failures are logged.
+6. If quota drift needs to be repaired without losing existing configuration, run non-destructive projection quota reconciliation explicitly during a maintenance window.
+
+These quota recovery guarantees apply to the built-in `MetadataRepositoryQueueProjectionStore`, `DirectoryQuotaRepository`, and built-in maintenance store. Non-destructive projection quota reconciliation that preserves existing configured limits applies only to that built-in maintenance path. Custom `IQueueProjectionStore` or `IQuotaProjectionMaintenanceStore` implementations keep their own locking, backup, and write semantics, and no stronger guarantees are implied.
 
 ## Recovery Flow Diagram
 
@@ -607,20 +648,22 @@ flowchart TD
     C -->|"No"| E["DatabaseRecoveryService"]
 
     E --> F["Rebuild metadata.db"]
-    F --> G["Prefer snapshot + queue.log replay"]
+    F --> G["Prefer staged snapshot + queue.log rebuild"]
     G --> H{"Is the recovery result sufficient"}
     H -->|"Yes"| I["metadata projection recovery complete"]
-    H -->|"No"| J["Fall back to physical file scan recovery"]
+    H -->|"No"| J["Fall back to exclusive backup and physical file scan"]
 
     I --> K["Rebuild quotas.db"]
     J --> K
-    K --> L["Prefer aggregating quota from the metadata projection"]
-    L --> M{"Is the metadata insufficient"}
-    M -->|"Yes"| N["Fall back to counting via physical directory scan"]
-    M -->|"No"| O["Write back the quota projection"]
-
-    N --> O
-    O --> P["Run manual quota reconciliation as needed"]
+    K --> L["Preflight metadata projection; if empty, optionally rebuild before quota lock"]
+    L --> M["Acquire quota rebuild lock and back up quotas.db"]
+    M --> N["Aggregate active metadata counts"]
+    N --> O{"Is metadata empty and physical files exist"}
+    O -->|"Yes"| P["Fall back to counting via physical directory scan"]
+    O -->|"No"| Q["Write back active counts; inactive-only metadata is valid zero"]
+    P --> R["Release quota lock before optional cleanup callback"]
+    Q --> R
+    R --> S["Run manual quota reconciliation as needed"]
 ```
 
 ## 12. How to Compensate When the Process Crashes but the Database Is Intact
@@ -698,6 +741,7 @@ In other words:
 
 ## 15. Additional Notes
 
+- Read-only deployments (such as a read-only application directory) must point all five writable locations at explicit writable paths: metadata via `WithMetadataDirectory`, quota via `WithQuotaDirectory`, queue via `WithQueueEventJournalOptions(options => options.QueueDirectory = ...)`, watchers via `WithFileWatcherConfigurationDirectory`, and source cleanup via `WithSourceCleanupOptions(options => options.DatabasePath = ...)`.
 - A direct read relies on the metadata projection to locate the physical file
 - Successful processing does not delete the file immediately; the file enters an independent durable delete stage
 - A process crash can lose in-memory projections, but orphan recovery and queue replay help the system converge

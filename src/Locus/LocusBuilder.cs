@@ -138,6 +138,34 @@ namespace Locus
         }
 
         /// <summary>
+        /// Configures queue event journal options.
+        /// </summary>
+        /// <param name="configure">Configuration action for queue event journal options.</param>
+        /// <returns>The builder for chaining.</returns>
+        public LocusBuilder WithQueueEventJournalOptions(Action<Storage.QueueEventJournalOptions> configure)
+        {
+            if (configure == null)
+                throw new ArgumentNullException(nameof(configure));
+
+            configure(_options.QueueEventJournal);
+            return this;
+        }
+
+        /// <summary>
+        /// Configures watcher source cleanup options.
+        /// </summary>
+        /// <param name="configure">Configuration action for source cleanup options.</param>
+        /// <returns>The builder for chaining.</returns>
+        public LocusBuilder WithSourceCleanupOptions(Action<SourceCleanupOptions> configure)
+        {
+            if (configure == null)
+                throw new ArgumentNullException(nameof(configure));
+
+            configure(_options.SourceCleanup);
+            return this;
+        }
+
+        /// <summary>
         /// Configures storage pool options.
         /// </summary>
         /// <param name="configure">Configuration action for storage pool options.</param>

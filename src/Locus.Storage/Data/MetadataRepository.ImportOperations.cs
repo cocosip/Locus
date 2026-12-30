@@ -52,9 +52,7 @@ namespace Locus.Storage.Data
 
             // Make write-behind rows for this tenant visible before the keyed lookup. Other
             // tenants are deliberately left untouched, matching the paged read contract.
-            if (_enableBackgroundPersistence && !DrainPersistenceQueueForTenant(tenantId))
-                throw new InvalidOperationException(
-                    $"Failed to drain pending metadata persistence for tenant '{tenantId}' before import operation lookup.");
+            RequireTenantPersistenceDrainForRead(tenantId, "import operation lookup");
 
             ct.ThrowIfCancellationRequested();
 

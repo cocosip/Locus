@@ -1269,7 +1269,14 @@ CREATE INDEX IF NOT EXISTS idx_files_tenant_created_at_file_key ON files(tenant_
             // Enqueue file key when it becomes Pending so the allocator can find it in O(1).
             // Non-Pending transitions are not explicitly removed from the queue; stale entries
             // are validated and skipped when GetNextPendingFileAsync dequeues them.
-            if (isP)
+            // FIFO: for Pending->Pending on a distinct metadata object that preserves both
+            // CreatedAt and AvailableForProcessingAt, keep the existing queue entry/generation;
+            // the allocator resolves the latest object from cache at lease. Enqueue when the
+            // schedule changed, or ReferenceEquals(previous, metadata) to tolerate in-place mutation.
+            if (isP && (!wasP
+                || ReferenceEquals(previous, metadata)
+                || previous!.CreatedAt != metadata.CreatedAt
+                || previous.AvailableForProcessingAt != metadata.AvailableForProcessingAt))
                 EnqueuePendingCandidate(metadata, refreshGeneration: wasP);
             if (observeProjectionWritePath)
             {
@@ -2720,9 +2727,7 @@ WHERE tenant_id = @tenant_id
             // The listing merges SQLite rows with the hot overlay, so pending write-behind rows for
             // this tenant must be flushed first (same contract as the paged overload). Done before
             // the database lock to keep the drain/database lock order.
-            if (_enableBackgroundPersistence && !DrainPersistenceQueueForTenant(tenantId))
-                throw new InvalidOperationException(
-                    $"Failed to drain pending metadata persistence for tenant '{tenantId}' before taking a snapshot.");
+            RequireTenantPersistenceDrainForRead(tenantId, "taking a snapshot");
 
             lock (GetDatabaseLock(tenantId))
             lock (GetCacheMutationLock(tenantId))
@@ -2783,8 +2788,7 @@ WHERE tenant_id = @tenant_id
             // The page is built from SQLite, so write-behind rows for this tenant must be flushed
             // first; otherwise a freshly added file is missing from the listing. This runs before
             // the database lock is taken to avoid inverting the drain/database lock order.
-            if (_enableBackgroundPersistence)
-                DrainPersistenceQueueForTenant(tenantId);
+            RequireTenantPersistenceDrainForRead(tenantId, "reading a metadata page");
 
             lock (GetDatabaseLock(tenantId))
             {
@@ -2849,8 +2853,7 @@ WHERE tenant_id = @tenant_id
 
             // Keep the paged read consistent with GetByTenantAsync: flush queued write-behind
             // rows for this tenant before building the page from SQLite.
-            if (_enableBackgroundPersistence)
-                DrainPersistenceQueueForTenant(tenantId);
+            RequireTenantPersistenceDrainForRead(tenantId, "reading a metadata page after key");
 
             var isFirstPage = afterFileKey == null;
             var sql = isFirstPage
@@ -5025,6 +5028,13 @@ LIMIT @limit;";
         // targeted barrier: if the background loop already dequeued operations for this tenant,
         // this call waits for that in-flight commit to finish before reading SQLite. Other
         // tenants are never scanned, dequeued, or requeued.
+        private void RequireTenantPersistenceDrainForRead(string tenantId, string operation)
+        {
+            if (_enableBackgroundPersistence && !DrainPersistenceQueueForTenant(tenantId))
+                throw new InvalidOperationException(
+                    $"Failed to drain pending metadata persistence for tenant '{tenantId}' before {operation}.");
+        }
+
         private bool DrainPersistenceQueueForTenant(string tenantId)
         {
             if (!_persistenceTenants.TryGetValue(tenantId, out var state))
@@ -5383,12 +5393,15 @@ LIMIT @limit;";
             {
                 try
                 {
-                    foreach (var op in ops)
+                    using (var commands = new FileWriteCommandScope(conn, txn))
                     {
-                        if (op.IsDelete)
-                            DeleteFile(conn, txn, op.FileKey);
-                        else
-                            UpsertFile(conn, txn, op.Metadata!);
+                        foreach (var op in ops)
+                        {
+                            if (op.IsDelete)
+                                commands.ExecuteDelete(op.FileKey);
+                            else
+                                commands.ExecuteUpsert(op.Metadata!);
+                        }
                     }
 
                     txn.Commit();
@@ -5448,8 +5461,11 @@ LIMIT @limit;";
             using var txn = conn.BeginTransaction();
             try
             {
-                foreach (var metadata in hotSnapshot)
-                    UpsertFile(conn, txn, metadata);
+                using (var commands = new FileWriteCommandScope(conn, txn))
+                {
+                    foreach (var metadata in hotSnapshot)
+                        commands.ExecuteUpsert(metadata);
+                }
 
                 txn.Commit();
             }
@@ -5626,11 +5642,7 @@ LIMIT @limit;";
             }
         }
 
-        private static bool UpsertFile(SqliteConnection conn, SqliteTransaction txn, FileMetadata m, bool insertOnly = false)
-        {
-            using var cmd = conn.CreateCommand();
-            cmd.Transaction = txn;
-            cmd.CommandText = @"
+        private const string InsertFileSqlPrefix = @"
 INSERT INTO files (
     file_key, tenant_id, volume_id, physical_path, directory_path, file_size,
     created_at, status, retry_count, last_failed_at, last_error,
@@ -5641,7 +5653,9 @@ VALUES (
     @created_at, @status, @retry_count, @last_failed_at, @last_error,
     @processing_start_time, @completed_at, @delete_succeeded_at, @dead_lettered_at, @available_for_processing_at,
     @original_file_name, @file_extension, @metadata_json)
-ON CONFLICT(file_key) DO UPDATE SET
+";
+
+        private const string UpsertFileSqlSuffix = @"ON CONFLICT(file_key) DO UPDATE SET
     tenant_id                  = excluded.tenant_id,
     volume_id                  = excluded.volume_id,
     physical_path              = excluded.physical_path,
@@ -5661,39 +5675,151 @@ ON CONFLICT(file_key) DO UPDATE SET
     file_extension             = excluded.file_extension,
     metadata_json              = excluded.metadata_json;";
 
-            if (insertOnly)
-                cmd.CommandText = cmd.CommandText.Substring(0, cmd.CommandText.IndexOf("ON CONFLICT", StringComparison.Ordinal))
-                    + "ON CONFLICT(file_key) DO NOTHING;";
+        private const string InsertOnlyFileSqlSuffix = "ON CONFLICT(file_key) DO NOTHING;";
 
-            cmd.Parameters.AddWithValue("@file_key", m.FileKey);
-            cmd.Parameters.AddWithValue("@tenant_id", m.TenantId);
-            cmd.Parameters.AddWithValue("@volume_id", m.VolumeId);
-            cmd.Parameters.AddWithValue("@physical_path", m.PhysicalPath);
-            cmd.Parameters.AddWithValue("@directory_path", m.DirectoryPath);
-            cmd.Parameters.AddWithValue("@file_size", m.FileSize);
-            cmd.Parameters.AddWithValue("@created_at", m.CreatedAt.ToString("O"));
-            cmd.Parameters.AddWithValue("@status", (int)m.Status);
-            cmd.Parameters.AddWithValue("@retry_count", m.RetryCount);
-            cmd.Parameters.AddWithValue("@last_failed_at", m.LastFailedAt.HasValue ? (object)m.LastFailedAt.Value.ToString("O") : DBNull.Value);
-            cmd.Parameters.AddWithValue("@last_error", (object?)m.LastError ?? DBNull.Value);
-            cmd.Parameters.AddWithValue("@processing_start_time", m.ProcessingStartTime.HasValue ? (object)m.ProcessingStartTime.Value.ToString("O") : DBNull.Value);
-            cmd.Parameters.AddWithValue("@completed_at", m.CompletedAt.HasValue ? (object)m.CompletedAt.Value.ToString("O") : DBNull.Value);
-            cmd.Parameters.AddWithValue("@delete_succeeded_at", m.DeleteSucceededAt.HasValue ? (object)m.DeleteSucceededAt.Value.ToString("O") : DBNull.Value);
-            cmd.Parameters.AddWithValue("@dead_lettered_at", m.DeadLetteredAt.HasValue ? (object)m.DeadLetteredAt.Value.ToString("O") : DBNull.Value);
-            cmd.Parameters.AddWithValue("@available_for_processing_at", m.AvailableForProcessingAt.HasValue ? (object)m.AvailableForProcessingAt.Value.ToString("O") : DBNull.Value);
-            cmd.Parameters.AddWithValue("@original_file_name", (object?)m.OriginalFileName ?? DBNull.Value);
-            cmd.Parameters.AddWithValue("@file_extension", (object?)m.FileExtension ?? DBNull.Value);
-            cmd.Parameters.AddWithValue("@metadata_json", m.Metadata != null ? (object)System.Text.Json.JsonSerializer.Serialize(m.Metadata) : DBNull.Value);
-            return cmd.ExecuteNonQuery() > 0;
+        private const string UpsertFileSql = InsertFileSqlPrefix + UpsertFileSqlSuffix;
+
+        private const string InsertOnlyFileSql = InsertFileSqlPrefix + InsertOnlyFileSqlSuffix;
+
+        private const string DeleteFileSql = "DELETE FROM files WHERE file_key = @file_key;";
+
+        private static bool UpsertFile(SqliteConnection conn, SqliteTransaction txn, FileMetadata m, bool insertOnly = false)
+        {
+            using var command = new FileUpsertCommand(conn, txn, insertOnly);
+            return command.Execute(m);
         }
 
-        private static void DeleteFile(SqliteConnection conn, SqliteTransaction txn, string fileKey)
+        private sealed class FileUpsertCommand : IDisposable
         {
-            using var cmd = conn.CreateCommand();
-            cmd.Transaction = txn;
-            cmd.CommandText = "DELETE FROM files WHERE file_key = @file_key;";
-            cmd.Parameters.AddWithValue("@file_key", fileKey);
-            cmd.ExecuteNonQuery();
+            private readonly SqliteCommand _command;
+            private readonly SqliteParameter _fileKey;
+            private readonly SqliteParameter _tenantId;
+            private readonly SqliteParameter _volumeId;
+            private readonly SqliteParameter _physicalPath;
+            private readonly SqliteParameter _directoryPath;
+            private readonly SqliteParameter _fileSize;
+            private readonly SqliteParameter _createdAt;
+            private readonly SqliteParameter _status;
+            private readonly SqliteParameter _retryCount;
+            private readonly SqliteParameter _lastFailedAt;
+            private readonly SqliteParameter _lastError;
+            private readonly SqliteParameter _processingStartTime;
+            private readonly SqliteParameter _completedAt;
+            private readonly SqliteParameter _deleteSucceededAt;
+            private readonly SqliteParameter _deadLetteredAt;
+            private readonly SqliteParameter _availableForProcessingAt;
+            private readonly SqliteParameter _originalFileName;
+            private readonly SqliteParameter _fileExtension;
+            private readonly SqliteParameter _metadataJson;
+
+            public FileUpsertCommand(SqliteConnection conn, SqliteTransaction txn, bool insertOnly = false)
+            {
+                _command = conn.CreateCommand();
+                _command.Transaction = txn;
+                _command.CommandText = insertOnly ? InsertOnlyFileSql : UpsertFileSql;
+                _fileKey = _command.Parameters.Add("@file_key", SqliteType.Text);
+                _tenantId = _command.Parameters.Add("@tenant_id", SqliteType.Text);
+                _volumeId = _command.Parameters.Add("@volume_id", SqliteType.Text);
+                _physicalPath = _command.Parameters.Add("@physical_path", SqliteType.Text);
+                _directoryPath = _command.Parameters.Add("@directory_path", SqliteType.Text);
+                _fileSize = _command.Parameters.Add("@file_size", SqliteType.Integer);
+                _createdAt = _command.Parameters.Add("@created_at", SqliteType.Text);
+                _status = _command.Parameters.Add("@status", SqliteType.Integer);
+                _retryCount = _command.Parameters.Add("@retry_count", SqliteType.Integer);
+                _lastFailedAt = _command.Parameters.Add("@last_failed_at", SqliteType.Text);
+                _lastError = _command.Parameters.Add("@last_error", SqliteType.Text);
+                _processingStartTime = _command.Parameters.Add("@processing_start_time", SqliteType.Text);
+                _completedAt = _command.Parameters.Add("@completed_at", SqliteType.Text);
+                _deleteSucceededAt = _command.Parameters.Add("@delete_succeeded_at", SqliteType.Text);
+                _deadLetteredAt = _command.Parameters.Add("@dead_lettered_at", SqliteType.Text);
+                _availableForProcessingAt = _command.Parameters.Add("@available_for_processing_at", SqliteType.Text);
+                _originalFileName = _command.Parameters.Add("@original_file_name", SqliteType.Text);
+                _fileExtension = _command.Parameters.Add("@file_extension", SqliteType.Text);
+                _metadataJson = _command.Parameters.Add("@metadata_json", SqliteType.Text);
+            }
+
+            internal bool Execute(FileMetadata m)
+            {
+                var metadata = m.Metadata;
+                _fileKey.Value = m.FileKey;
+                _tenantId.Value = m.TenantId;
+                _volumeId.Value = m.VolumeId;
+                _physicalPath.Value = m.PhysicalPath;
+                _directoryPath.Value = m.DirectoryPath;
+                _fileSize.Value = m.FileSize;
+                _createdAt.Value = m.CreatedAt.ToString("O");
+                _status.Value = (int)m.Status;
+                _retryCount.Value = m.RetryCount;
+                _lastFailedAt.Value = ToDbTimestampOrNull(m.LastFailedAt);
+                _lastError.Value = (object?)m.LastError ?? DBNull.Value;
+                _processingStartTime.Value = ToDbTimestampOrNull(m.ProcessingStartTime);
+                _completedAt.Value = ToDbTimestampOrNull(m.CompletedAt);
+                _deleteSucceededAt.Value = ToDbTimestampOrNull(m.DeleteSucceededAt);
+                _deadLetteredAt.Value = ToDbTimestampOrNull(m.DeadLetteredAt);
+                _availableForProcessingAt.Value = ToDbTimestampOrNull(m.AvailableForProcessingAt);
+                _originalFileName.Value = (object?)m.OriginalFileName ?? DBNull.Value;
+                _fileExtension.Value = (object?)m.FileExtension ?? DBNull.Value;
+                _metadataJson.Value = metadata != null
+                    ? (object)System.Text.Json.JsonSerializer.Serialize(metadata)
+                    : DBNull.Value;
+                return _command.ExecuteNonQuery() > 0;
+            }
+
+            public void Dispose()
+            {
+                _command.Dispose();
+            }
+        }
+
+        private static object ToDbTimestampOrNull(DateTime? value)
+        {
+            return value.HasValue ? (object)value.Value.ToString("O") : DBNull.Value;
+        }
+
+        private sealed class FileWriteCommandScope : IDisposable
+        {
+            private readonly SqliteConnection _connection;
+            private readonly SqliteTransaction _transaction;
+            private FileUpsertCommand? _upsertCommand;
+            private SqliteCommand? _deleteCommand;
+            private SqliteParameter? _deleteFileKey;
+
+            public FileWriteCommandScope(SqliteConnection connection, SqliteTransaction transaction)
+            {
+                _connection = connection;
+                _transaction = transaction;
+            }
+
+            public void ExecuteUpsert(FileMetadata metadata)
+            {
+                if (_upsertCommand == null)
+                    _upsertCommand = new FileUpsertCommand(_connection, _transaction);
+
+                _upsertCommand.Execute(metadata);
+            }
+
+            public void ExecuteDelete(string fileKey)
+            {
+                if (_deleteCommand == null)
+                {
+                    _deleteCommand = _connection.CreateCommand();
+                    _deleteCommand.Transaction = _transaction;
+                    _deleteCommand.CommandText = DeleteFileSql;
+                    _deleteFileKey = _deleteCommand.Parameters.Add("@file_key", SqliteType.Text);
+                }
+
+                _deleteFileKey!.Value = fileKey;
+                _deleteCommand.ExecuteNonQuery();
+            }
+
+            public void Dispose()
+            {
+                _upsertCommand?.Dispose();
+                _deleteCommand?.Dispose();
+                _upsertCommand = null;
+                _deleteCommand = null;
+                _deleteFileKey = null;
+            }
         }
 
         // Rebuilds _pendingKeys / _delayedQueues for any tenant whose queues are significantly larger than

@@ -648,6 +648,56 @@ namespace Locus.Storage.Tests
         }
 
         [Fact]
+        public async Task ProjectionBatch_AcceptedMarkerOnly_PreservesPendingFifo()
+        {
+            var ct = TestContext.Current.CancellationToken;
+            var first = CreateMetadata("fifo-first", FileProcessingStatus.Pending);
+            var second = CreateMetadata("fifo-second", FileProcessingStatus.Pending);
+            QueueProjectionMetadataState.MarkAcceptedProjectionPending(first);
+
+            await _repository.AddOrUpdateAsync(first, ct);
+            await _repository.AddOrUpdateAsync(second, ct);
+
+            var applied = first.Clone();
+            QueueProjectionMetadataState.MarkAcceptedProjectionApplied(applied);
+            var batch = _repository.BeginProjectionBatch(_tenantId);
+            await batch.UpsertProjectedFileAsync(applied, ct);
+            await batch.FlushAsync(ct);
+
+            var allocatedFirst = await _repository.GetNextPendingFileAsync(_tenantId, ct);
+            Assert.NotNull(allocatedFirst);
+            Assert.Equal(first.FileKey, allocatedFirst!.FileKey);
+            Assert.True(QueueProjectionMetadataState.IsAcceptedProjectionApplied(allocatedFirst));
+
+            var allocatedSecond = await _repository.GetNextPendingFileAsync(_tenantId, ct);
+            Assert.NotNull(allocatedSecond);
+            Assert.Equal(second.FileKey, allocatedSecond!.FileKey);
+        }
+
+        [Fact]
+        public async Task ProjectionBatch_ClearingFutureAvailability_AllocatesImmediately()
+        {
+            var ct = TestContext.Current.CancellationToken;
+            var delayed = CreateMetadata("delayed-ready", FileProcessingStatus.Pending);
+            delayed.AvailableForProcessingAt = DateTime.UtcNow.AddDays(1);
+            QueueProjectionMetadataState.MarkAcceptedProjectionPending(delayed);
+            await _repository.AddOrUpdateAsync(delayed, ct);
+
+            var ready = delayed.Clone();
+            ready.AvailableForProcessingAt = null;
+            QueueProjectionMetadataState.MarkAcceptedProjectionApplied(ready);
+            var batch = _repository.BeginProjectionBatch(_tenantId);
+            await batch.UpsertProjectedFileAsync(ready, ct);
+            await batch.FlushAsync(ct);
+
+            var allocated = await _repository.GetNextPendingFileAsync(_tenantId, ct);
+            Assert.NotNull(allocated);
+            Assert.Equal(delayed.FileKey, allocated!.FileKey);
+            Assert.Null(allocated.AvailableForProcessingAt);
+            Assert.True(QueueProjectionMetadataState.IsAcceptedProjectionApplied(allocated));
+        }
+
+        [Fact]
         public async Task ProjectionBatch_CommittedDelete_DoesNotRollbackWhenCheckpointFails()
         {
             const string tenantId = "tenant-checkpoint";

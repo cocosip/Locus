@@ -65,8 +65,7 @@ namespace Locus.Storage.Data
             {
                 // Cold rows are read from SQLite. Flush queued write-behind operations for this
                 // tenant first so a just-transitioned cold row is not mistaken for an orphan.
-                if (_enableBackgroundPersistence)
-                    DrainPersistenceQueueForTenant(tenantId);
+                RequireTenantPersistenceDrainForRead(tenantId, "checking orphan physical paths");
 
                 for (var offset = 0; offset < unresolved.Count; offset += PhysicalPathLookupQueryBatchSize)
                 {

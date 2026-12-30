@@ -685,8 +685,13 @@ namespace Locus.Storage
                     if (_ackMode == QueueEventJournalAckMode.Durable)
                         CloseTenantAppendStream(writer);
 
-                    var state = LoadJournalStateForLockedOperation(writer.TenantId, allowJournalScanCatchUp: true);
-                    await RepairCorruptTailCoreAsync(writer.TenantId, state, appendLock, writer.Cancellation.Token, lockAlreadyHeld: true).ConfigureAwait(false);
+                    var state = LoadJournalStateForLockedOperationCore(writer.TenantId, allowJournalScanCatchUp: true, out var journalLengthMatched);
+                    // The cross-instance tenant lock is held, so no other instance can append,
+                    // compact, or rewrite the journal; with the state stamp unchanged and the
+                    // journal's measured length equal to the expected length, RepairCorruptTailCoreAsync
+                    // could not find a tail to repair.
+                    if (!journalLengthMatched)
+                        await RepairCorruptTailCoreAsync(writer.TenantId, state, appendLock, writer.Cancellation.Token, lockAlreadyHeld: true).ConfigureAwait(false);
                     var stream = GetOrOpenAppendStream(writer, state);
                     var shouldFlushBeforeAck = ShouldFlushBeforeAck(writer);
                     var keepStreamOpen = false;
@@ -1350,18 +1355,30 @@ namespace Locus.Storage
 
         private JournalState LoadJournalStateForLockedOperation(string tenantId, bool allowJournalScanCatchUp)
         {
+            return LoadJournalStateForLockedOperationCore(tenantId, allowJournalScanCatchUp, out _);
+        }
+
+        private JournalState LoadJournalStateForLockedOperationCore(
+            string tenantId,
+            bool allowJournalScanCatchUp,
+            out bool journalLengthMatched)
+        {
+            journalLengthMatched = false;
             var state = LoadJournalState(tenantId);
             if (!HasJournalStateFileChangedSinceCached(tenantId))
             {
                 if (allowJournalScanCatchUp)
                 {
                     var path = GetJournalPath(tenantId);
-                    if (_fileSystem.File.Exists(path))
+                    var fileInfo = _fileSystem.FileInfo.New(path);
+                    if (fileInfo.Exists)
                     {
                         var expectedLength = Math.Max(0, state.TailOffset - state.BaseOffset);
-                        var fileLength = _fileSystem.FileInfo.New(path).Length;
+                        var fileLength = fileInfo.Length;
                         if (fileLength != expectedLength)
                             return ReloadJournalStateFromDisk(tenantId, scanJournal: true);
+
+                        journalLengthMatched = true;
                     }
                 }
 
@@ -1735,10 +1752,10 @@ namespace Locus.Storage
         private JournalStateFileStamp GetJournalStateFileStamp(string tenantId)
         {
             var path = GetJournalStatePath(tenantId);
-            if (!_fileSystem.File.Exists(path))
+            var info = _fileSystem.FileInfo.New(path);
+            if (!info.Exists)
                 return JournalStateFileStamp.Missing;
 
-            var info = _fileSystem.FileInfo.New(path);
             return new JournalStateFileStamp(exists: true, info.Length, info.LastWriteTimeUtc);
         }
 

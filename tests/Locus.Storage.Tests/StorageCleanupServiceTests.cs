@@ -1465,6 +1465,45 @@ namespace Locus.Storage.Tests
         }
 
         [Fact]
+        public async Task ReconcileQuotaCountsAsync_KeepsDisabledQuotaWithZeroMaxCount()
+        {
+            var existing = await _quotaRepository.GetOrCreateAsync("tenant-001", "/disabled", CancellationToken.None);
+            await _quotaRepository.UpdateAsync("tenant-001", new DirectoryQuota
+            {
+                DirectoryPath = "/disabled",
+                CurrentCount = 0,
+                MaxCount = 0,
+                Enabled = false,
+                CreatedAt = existing.CreatedAt,
+                LastUpdated = existing.LastUpdated,
+            }, CancellationToken.None);
+
+            await _cleanupService.ReconcileQuotaCountsAsync("tenant-001", CancellationToken.None);
+
+            var disabledQuota = await _quotaRepository.GetAsync("tenant-001", "/disabled", CancellationToken.None);
+            Assert.NotNull(disabledQuota);
+            Assert.Equal(0, disabledQuota!.CurrentCount);
+            Assert.Equal(0, disabledQuota.MaxCount);
+            Assert.False(disabledQuota.Enabled);
+        }
+
+        [Fact]
+        public async Task ReconcileQuotaCountsAsync_PruningStaleRowZeroesWarmDirectoryManagerState()
+        {
+            await _directoryQuotaManager.ApplyAcceptedProjectionAsync("tenant-001", "/stale", CancellationToken.None);
+            await _directoryQuotaManager.ApplyAcceptedProjectionAsync("tenant-001", "/stale", CancellationToken.None);
+
+            await _cleanupService.ReconcileQuotaCountsAsync("tenant-001", CancellationToken.None);
+
+            Assert.Null(await _quotaRepository.GetAsync("tenant-001", "/stale", CancellationToken.None));
+            Assert.Equal(0, await _directoryQuotaManager.GetFileCountAsync("tenant-001", "/stale", CancellationToken.None));
+
+            await _directoryQuotaManager.ApplyDeleteSucceededProjectionAsync("tenant-001", "/stale", CancellationToken.None);
+
+            Assert.Null(await _quotaRepository.GetAsync("tenant-001", "/stale", CancellationToken.None));
+        }
+
+        [Fact]
         public async Task ReconcileQuotaCountsAsync_ReconcilesQuotaUp_WhenMetadataStillOwnsTheFile()
         {
             var tenantPath = Path.Combine(_volumePath, "tenant-001");

@@ -1023,63 +1023,103 @@ namespace Locus.Storage
             if (string.IsNullOrWhiteSpace(tenantId))
                 throw new ArgumentException("TenantId cannot be empty", nameof(tenantId));
 
-            // Streamed and accumulated in one pass. This previously materialized every row of the
-            // tenant (plus a LINQ GroupBy allocation) just to obtain two counts. Note that this is a
-            // multi-page read rather than a single atomic snapshot; the counts are used to repair
-            // quota drift, which is already best-effort against concurrent adds and deletes.
+            // When the built-in projection, quota maintenance store, and both quota managers share
+            // one repository, reconcile directly from a single pinned snapshot using disk-based
+            // active-directory aggregation. Other combinations fall back to the paged scan.
+            if (_projectionStore is MetadataRepositoryQueueProjectionStore metadataProjectionStore
+                && _quotaMaintenanceStore is DirectoryQuotaRepositoryProjectionMaintenanceStore builtInQuotaMaintenanceStore
+                && _tenantQuotaManager is TenantQuotaManager builtInTenantQuotaManager
+                && _directoryQuotaManager is DirectoryQuotaManager builtInDirectoryQuotaManager
+                && ReferenceEquals(builtInTenantQuotaManager.BuiltInRepository, builtInQuotaMaintenanceStore.Repository)
+                && ReferenceEquals(builtInDirectoryQuotaManager.BuiltInRepository, builtInQuotaMaintenanceStore.Repository))
+            {
+                using (var snapshot = metadataProjectionStore.Repository.OpenProjectionSnapshot(tenantId, ct))
+                {
+                    await builtInQuotaMaintenanceStore
+                        .ReconcileSnapshotCountsAsync(tenantId, snapshot.ReadActiveQuotaGroups(ct), ct)
+                        .ConfigureAwait(false);
+                }
+
+                return;
+            }
+
+            // Custom stores fall back to a paged scan that accumulates both counts in one
+            // pass; that scan is not atomic, which is acceptable here because the counts repair quota
+            // drift and are already best-effort against concurrent adds and deletes.
             var expectedTenantCount = 0;
             var expectedDirectoryCounts = new Dictionary<string, int>(StringComparer.Ordinal);
 
-            await foreach (var page in ProjectionPageScan
-                .EnumerateAsync(_projectionStore, tenantId, ProjectionPageScan.DefaultPageSize, ct)
-                .ConfigureAwait(false))
+            if (_projectionStore is MetadataRepositoryQueueProjectionStore store)
             {
-                foreach (var metadata in page)
+                using (var snapshot = store.Repository.OpenProjectionSnapshot(tenantId, ct))
                 {
-                    if (!ActiveQuotaMetadata.CountsTowardActiveQuota(metadata))
-                        continue;
+                    expectedTenantCount = snapshot.AccumulateActiveQuotas(expectedDirectoryCounts, ct);
+                }
+            }
+            else
+            {
+                await foreach (var page in ProjectionPageScan
+                    .EnumerateAsync(_projectionStore, tenantId, ProjectionPageScan.DefaultPageSize, ct)
+                    .ConfigureAwait(false))
+                {
+                    foreach (var metadata in page)
+                    {
+                        if (!ActiveQuotaMetadata.CountsTowardActiveQuota(metadata))
+                            continue;
 
-                    expectedTenantCount++;
+                        expectedTenantCount++;
 
-                    var directoryPath = DirectoryPathNormalizer.Normalize(metadata.DirectoryPath);
-                    expectedDirectoryCounts.TryGetValue(directoryPath, out var existingCount);
-                    expectedDirectoryCounts[directoryPath] = existingCount + 1;
+                        var directoryPath = DirectoryPathNormalizer.Normalize(metadata.DirectoryPath);
+                        expectedDirectoryCounts.TryGetValue(directoryPath, out var existingCount);
+                        expectedDirectoryCounts[directoryPath] = existingCount + 1;
+                    }
                 }
             }
 
-            var existingDirectoryQuotas = (await _quotaMaintenanceStore.GetQuotaRowsAsync(tenantId, ct))
-                .Where(quota => !string.IsNullOrWhiteSpace(quota.DirectoryPath)
-                    && !string.Equals(quota.DirectoryPath, tenantId, StringComparison.Ordinal))
-                .ToDictionary(quota => quota.DirectoryPath, quota => quota, StringComparer.Ordinal);
+            var directoryQuotaReconciliationManager = _directoryQuotaManager as IDirectoryQuotaReconciliationManager;
 
-            var knownDirectoryPaths = new HashSet<string>(existingDirectoryQuotas.Keys, StringComparer.Ordinal);
-
-            foreach (var directoryPath in expectedDirectoryCounts.Keys)
-                knownDirectoryPaths.Add(directoryPath);
-
-            foreach (var directoryPath in knownDirectoryPaths)
+            async Task SetDirectoryCountAsync(string directoryPath, int expectedCount)
             {
-                var expectedDirectoryCount = expectedDirectoryCounts.TryGetValue(directoryPath, out var count)
-                    ? count
-                    : 0;
-
-                if (expectedDirectoryCount == 0
-                    && existingDirectoryQuotas.TryGetValue(directoryPath, out var existingQuota)
-                    && !HasExplicitQuotaLimit(existingQuota))
+                if (directoryQuotaReconciliationManager != null)
                 {
+                    await directoryQuotaReconciliationManager.SetFileCountAsync(tenantId, directoryPath, expectedCount, ct);
+                }
+                else
+                {
+                    await _quotaMaintenanceStore.SetProjectedCountAsync(tenantId, directoryPath, expectedCount, ct);
+                }
+            }
+
+            foreach (var existingQuota in await _quotaMaintenanceStore.GetQuotaRowsAsync(tenantId, ct))
+            {
+                if (string.IsNullOrWhiteSpace(existingQuota.DirectoryPath)
+                    || string.Equals(existingQuota.DirectoryPath, tenantId, StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                var directoryPath = existingQuota.DirectoryPath;
+                if (expectedDirectoryCounts.TryGetValue(directoryPath, out var expectedDirectoryCount))
+                {
+                    expectedDirectoryCounts.Remove(directoryPath);
+                    await SetDirectoryCountAsync(directoryPath, expectedDirectoryCount);
+                    continue;
+                }
+
+                if (!HasExplicitQuotaLimit(existingQuota))
+                {
+                    if (existingQuota.CurrentCount != 0 && directoryQuotaReconciliationManager != null)
+                        await directoryQuotaReconciliationManager.SetFileCountAsync(tenantId, directoryPath, 0, ct);
+
                     await _quotaMaintenanceStore.RemoveQuotaAsync(tenantId, directoryPath, ct);
                     continue;
                 }
 
-                if (_directoryQuotaManager is IDirectoryQuotaReconciliationManager directoryQuotaReconciliationManager)
-                {
-                    await directoryQuotaReconciliationManager.SetFileCountAsync(tenantId, directoryPath, expectedDirectoryCount, ct);
-                }
-                else
-                {
-                    await _quotaMaintenanceStore.SetProjectedCountAsync(tenantId, directoryPath, expectedDirectoryCount, ct);
-                }
+                await SetDirectoryCountAsync(directoryPath, 0);
             }
+
+            foreach (var expectedDirectory in expectedDirectoryCounts)
+                await SetDirectoryCountAsync(expectedDirectory.Key, expectedDirectory.Value);
 
             if (_tenantQuotaManager is ITenantQuotaReconciliationManager tenantQuotaReconciliationManager)
                 await tenantQuotaReconciliationManager.SetFileCountAsync(tenantId, expectedTenantCount, ct);
@@ -1112,6 +1152,12 @@ namespace Locus.Storage
 
         private async Task PruneZeroCountUnlimitedQuotaEntriesAsync(string tenantId, CancellationToken ct = default)
         {
+            if (_quotaMaintenanceStore is DirectoryQuotaRepositoryProjectionMaintenanceStore builtInQuotaMaintenanceStore)
+            {
+                await builtInQuotaMaintenanceStore.Repository.PruneDefaultZeroCountsAsync(tenantId, ct).ConfigureAwait(false);
+                return;
+            }
+
             var quotas = (await _quotaMaintenanceStore.GetQuotaRowsAsync(tenantId, ct)).ToArray();
 
             foreach (var quota in quotas)
@@ -1136,7 +1182,9 @@ namespace Locus.Storage
             if (quota == null)
                 throw new ArgumentNullException(nameof(quota));
 
-            return quota.MaxCount > 0;
+            // Disabled rows with MaxCount == 0 are still configured quotas and must survive
+            // pruning; only untouched enabled/unlimited rows are stale.
+            return quota.MaxCount > 0 || !quota.Enabled;
         }
 
         /// <inheritdoc/>

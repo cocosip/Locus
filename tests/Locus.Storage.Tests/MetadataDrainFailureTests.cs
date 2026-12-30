@@ -1,5 +1,6 @@
 using System.IO.Abstractions;
 using Locus.Core.Models;
+using Locus.Storage;
 using Locus.Storage.Data;
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -10,7 +11,7 @@ namespace Locus.Storage.Tests;
 public sealed class MetadataDrainFailureTests
 {
     [Fact]
-    public async Task SnapshotAndImportLookup_WhenTargetedTenantDrainFails_ThrowInvalidOperationException()
+    public async Task SqliteBackedReads_WhenTargetedTenantDrainFails_ThrowInvalidOperationException()
     {
         var fileSystem = new System.IO.Abstractions.FileSystem();
         var rootDirectory = Path.Combine(Path.GetTempPath(), $"locus-drain-failure-{Guid.NewGuid():N}");
@@ -53,6 +54,22 @@ public sealed class MetadataDrainFailureTests
             var lookupException = await Assert.ThrowsAsync<InvalidOperationException>(
                 () => repository.GetImportOperationFileKeyAsync(tenantId, "operation-drain-failure", ct));
             Assert.Contains("Failed to drain pending metadata persistence", lookupException.Message);
+
+            var pagedException = await Assert.ThrowsAsync<InvalidOperationException>(
+                () => repository.GetByTenantAsync(tenantId, 0, 10, ct));
+            Assert.Contains("Failed to drain pending metadata persistence", pagedException.Message);
+
+            var pageAfterKeyException = await Assert.ThrowsAsync<InvalidOperationException>(
+                () => repository.GetPageAfterKeyAsync(tenantId, null, null, 10, ct));
+            Assert.Contains("Failed to drain pending metadata persistence", pageAfterKeyException.Message);
+
+            var orphanLookup = Assert.IsAssignableFrom<IOrphanPhysicalPathLookupStore>(repository);
+            var orphanException = await Assert.ThrowsAsync<InvalidOperationException>(
+                () => orphanLookup.FindKnownPhysicalPathsAsync(
+                    tenantId,
+                    new[] { "/test/non-hot-orphan-candidate.dat" },
+                    ct));
+            Assert.Contains("Failed to drain pending metadata persistence", orphanException.Message);
         }
         finally
         {

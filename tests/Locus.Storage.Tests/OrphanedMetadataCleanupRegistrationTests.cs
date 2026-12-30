@@ -21,29 +21,42 @@ namespace Locus.Storage.Tests
     {
         private static int CountOrphanServices(Action<LocusOptions> configure)
         {
-            var services = new ServiceCollection();
-            services.AddLogging();
-            services.AddLocus(options =>
+            var tempRoot = Directory.CreateTempSubdirectory("locus-orphan-registration");
+            try
             {
-                options.Volumes.Add(new VolumeConfiguration
+                var services = new ServiceCollection();
+                services.AddLogging();
+                services.AddLocus(options =>
                 {
-                    VolumeId = "vol-001",
-                    MountPath = Path.Combine(Path.GetTempPath(), "locus-orphan-registration"),
-                    VolumeType = "LocalFileSystem",
-                    InitialDelayMs = 0,
-                    HealthCheckDelayMs = 0
+                    options.MetadataDirectory = Path.Combine(tempRoot.FullName, "metadata");
+                    options.QuotaDirectory = Path.Combine(tempRoot.FullName, "quota");
+                    options.QueueEventJournal.QueueDirectory = Path.Combine(tempRoot.FullName, "queue");
+                    options.FileWatcherConfigurationDirectory = Path.Combine(tempRoot.FullName, "watchers");
+                    options.SourceCleanup.DatabasePath = Path.Combine(options.FileWatcherConfigurationDirectory, "source-cleanup.db");
+                    options.Volumes.Add(new VolumeConfiguration
+                    {
+                        VolumeId = "vol-001",
+                        MountPath = Path.Combine(tempRoot.FullName, "volume"),
+                        VolumeType = "LocalFileSystem",
+                        InitialDelayMs = 0,
+                        HealthCheckDelayMs = 0
+                    });
+                    configure(options);
                 });
-                configure(options);
-            });
 
-            using var provider = services.BuildServiceProvider();
+                using var provider = services.BuildServiceProvider();
 
-            // Construct the hosted-service factories directly instead of resolving every
-            // IHostedService: the other workers need dependencies this test does not set up.
-            return services
-                .Where(d => d.ServiceType == typeof(IHostedService) && d.ImplementationFactory != null)
-                .Select(d => d.ImplementationFactory!(provider))
-                .Count(s => s is OrphanedMetadataCleanupService);
+                // Construct the hosted-service factories directly instead of resolving every
+                // IHostedService: the other workers need dependencies this test does not set up.
+                return services
+                    .Where(d => d.ServiceType == typeof(IHostedService) && d.ImplementationFactory != null)
+                    .Select(d => d.ImplementationFactory!(provider))
+                    .Count(s => s is OrphanedMetadataCleanupService);
+            }
+            finally
+            {
+                tempRoot.Delete(true);
+            }
         }
 
         [Theory]

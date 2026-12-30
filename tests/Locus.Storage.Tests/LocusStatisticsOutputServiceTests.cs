@@ -19,23 +19,36 @@ namespace Locus.Storage.Tests
         [Fact]
         public void AddLocus_WhenStatisticsOutputEnabled_RegistersHostedOutputService()
         {
-            var services = new ServiceCollection();
-            services.AddLogging();
-
-            services.AddLocus(options =>
+            var tempRoot = Directory.CreateTempSubdirectory("locus-statistics-output");
+            try
             {
-                AddVolume(options);
-                options.Statistics.Enabled = true;
-                options.Statistics.Output.Enabled = true;
-                options.Statistics.Output.Interval = TimeSpan.FromSeconds(30);
-                options.Statistics.Output.QueryWindow = TimeSpan.FromMinutes(1);
-            });
+                var services = new ServiceCollection();
+                services.AddLogging();
 
-            using var provider = services.BuildServiceProvider();
+                services.AddLocus(options =>
+                {
+                    options.MetadataDirectory = Path.Combine(tempRoot.FullName, "metadata");
+                    options.QuotaDirectory = Path.Combine(tempRoot.FullName, "quota");
+                    options.QueueEventJournal.QueueDirectory = Path.Combine(tempRoot.FullName, "queue");
+                    options.FileWatcherConfigurationDirectory = Path.Combine(tempRoot.FullName, "watchers");
+                    options.SourceCleanup.DatabasePath = Path.Combine(options.FileWatcherConfigurationDirectory, "source-cleanup.db");
+                    AddVolume(options, tempRoot.FullName);
+                    options.Statistics.Enabled = true;
+                    options.Statistics.Output.Enabled = true;
+                    options.Statistics.Output.Interval = TimeSpan.FromSeconds(30);
+                    options.Statistics.Output.QueryWindow = TimeSpan.FromMinutes(1);
+                });
 
-            Assert.Contains(
-                provider.GetServices<IHostedService>(),
-                service => service.GetType().Name == "LocusStatisticsOutputService");
+                using var provider = services.BuildServiceProvider();
+
+                Assert.Contains(
+                    provider.GetServices<IHostedService>(),
+                    service => service.GetType().Name == "LocusStatisticsOutputService");
+            }
+            finally
+            {
+                tempRoot.Delete(true);
+            }
         }
 
         [Fact]
@@ -74,12 +87,12 @@ namespace Locus.Storage.Tests
                     && invocation.Arguments[2]?.ToString()?.Contains("Locus statistics summary") == true);
         }
 
-        private static void AddVolume(LocusOptions options)
+        private static void AddVolume(LocusOptions options, string tempRoot)
         {
             options.Volumes.Add(new VolumeConfiguration
             {
                 VolumeId = "vol-001",
-                MountPath = Path.Combine(Path.GetTempPath(), "locus-statistics-output"),
+                MountPath = Path.Combine(tempRoot, "volume"),
                 VolumeType = "LocalFileSystem",
                 InitialDelayMs = 0,
                 HealthCheckDelayMs = 0

@@ -15,7 +15,7 @@ using Microsoft.Extensions.Logging.Abstractions;
 
 namespace Locus.Benchmarks
 {
-    internal static class MetadataColdStartMemoryCommand
+    internal static partial class MetadataColdStartMemoryCommand
     {
         private const string ScenarioName = "metadata-cold-start-memory";
         private const string DefaultTenantId = "memory-tenant";
@@ -56,6 +56,22 @@ namespace Locus.Benchmarks
                 ? Path.Combine(Path.GetTempPath(), $"locus-metadata-cold-start-{Guid.NewGuid():N}")
                 : Path.GetFullPath(options.RootDirectory!);
             var metadataDirectory = Path.Combine(root, "metadata");
+            var dbPath = Path.Combine(metadataDirectory, options.TenantId, "metadata.db");
+
+            if (options.ReuseSeeded)
+            {
+                if (!Directory.Exists(root))
+                {
+                    Console.Error.WriteLine($"FAILED: --reuse-seeded requires an existing --root directory: {root}");
+                    return 1;
+                }
+
+                if (!File.Exists(dbPath))
+                {
+                    Console.Error.WriteLine($"FAILED: --reuse-seeded requires an existing tenant metadata database: {dbPath}");
+                    return 1;
+                }
+            }
 
             Console.WriteLine(
                 $"Running {ScenarioName}: cold={options.ColdCount}, hot={options.HotCount}, batchSize={options.StartupLoadBatchSize}, tenant={options.TenantId}");
@@ -63,20 +79,39 @@ namespace Locus.Benchmarks
 
             try
             {
-                if (Directory.Exists(root) && !options.KeepDirectory)
-                    Directory.Delete(root, recursive: true);
+                DatasetCounts counts;
+                if (!options.ReuseSeeded)
+                {
+                    if (Directory.Exists(root) && !options.KeepDirectory)
+                        Directory.Delete(root, recursive: true);
 
-                Directory.CreateDirectory(metadataDirectory);
-                InitializeTenantDatabase(fileSystem, metadataDirectory, options);
+                    Directory.CreateDirectory(metadataDirectory);
+                    InitializeTenantDatabase(fileSystem, metadataDirectory, options);
 
-                var dbPath = Path.Combine(metadataDirectory, options.TenantId, "metadata.db");
-                var seedStopwatch = Stopwatch.StartNew();
-                SeedRows(dbPath, options);
-                seedStopwatch.Stop();
+                    var seedStopwatch = Stopwatch.StartNew();
+                    SeedRows(dbPath, options);
+                    seedStopwatch.Stop();
 
-                var counts = ReadCounts(dbPath);
-                Console.WriteLine(
-                    $"Seeded rows in {seedStopwatch.Elapsed.TotalSeconds:F2}s: total={counts.Total}, hot={counts.Hot}, cold={counts.Cold}, completed={counts.Completed}");
+                    counts = ReadCounts(dbPath);
+                    Console.WriteLine(
+                        $"Seeded rows in {seedStopwatch.Elapsed.TotalSeconds:F2}s: total={counts.Total}, hot={counts.Hot}, cold={counts.Cold}, completed={counts.Completed}");
+                }
+                else
+                {
+                    counts = ReadCounts(dbPath);
+                    var expectedTotal = (long)options.ColdCount + options.HotCount;
+                    if (counts.Hot != options.HotCount
+                        || counts.Cold != options.ColdCount
+                        || counts.Total != expectedTotal)
+                    {
+                        Console.Error.WriteLine(
+                            $"FAILED: reused dataset counts mismatch. expected total={expectedTotal}, hot={options.HotCount}, cold={options.ColdCount}; actual total={counts.Total}, hot={counts.Hot}, cold={counts.Cold}.");
+                        return 2;
+                    }
+
+                    Console.WriteLine(
+                        $"Reusing seeded rows: total={counts.Total}, hot={counts.Hot}, cold={counts.Cold}, completed={counts.Completed}");
+                }
 
                 if (options.AttachDelaySeconds > 0)
                 {
@@ -131,6 +166,18 @@ namespace Locus.Benchmarks
                     Console.Error.WriteLine(
                         $"FAILED: hot cache count mismatch. expected={counts.Hot}, actual={hotCachedCount}");
                     return 2;
+                }
+
+                if (options.ProjectionRoundtrip)
+                {
+                    var projectionExitCode = await RunProjectionRoundtripAsync(
+                        fileSystem,
+                        repository,
+                        dbPath,
+                        options,
+                        counts).ConfigureAwait(false);
+                    if (projectionExitCode != 0)
+                        return projectionExitCode;
                 }
 
                 Console.WriteLine("PASS: cold metadata rows remained in SQLite and were not loaded into the hot cache.");
@@ -462,9 +509,44 @@ VALUES (
                         }
                         break;
 
+                    case "--projection-roundtrip":
+                        if (!bool.TryParse(value, out options.ProjectionRoundtrip))
+                        {
+                            error = "--projection-roundtrip must be true or false.";
+                            return false;
+                        }
+                        break;
+
+                    case "--reuse-seeded":
+                        if (!bool.TryParse(value, out options.ReuseSeeded))
+                        {
+                            error = "--reuse-seeded must be true or false.";
+                            return false;
+                        }
+                        break;
+
                     default:
                         error = $"Unknown argument '{optionName}'.";
                         return false;
+                }
+            }
+
+            if (options.ReuseSeeded)
+            {
+                if (string.IsNullOrWhiteSpace(options.RootDirectory))
+                {
+                    error = "--reuse-seeded requires --root.";
+                    return false;
+                }
+                if (!options.KeepDirectory)
+                {
+                    error = "--reuse-seeded requires --keep.";
+                    return false;
+                }
+                if (!options.ProjectionRoundtrip)
+                {
+                    error = "--reuse-seeded requires --projection-roundtrip.";
+                    return false;
                 }
             }
 
@@ -483,7 +565,9 @@ VALUES (
             }
 
             optionName = arg;
-            if (string.Equals(arg, "--keep", StringComparison.OrdinalIgnoreCase))
+            if (string.Equals(arg, "--keep", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(arg, "--projection-roundtrip", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(arg, "--reuse-seeded", StringComparison.OrdinalIgnoreCase))
             {
                 value = "true";
                 return true;
@@ -513,6 +597,8 @@ VALUES (
             Console.WriteLine("  --keep                      Keep generated SQLite files after the run");
             Console.WriteLine("  --attach-delay <seconds>    Wait after seeding so external profilers can attach");
             Console.WriteLine("  --cold-query-limit <count>  Cold cleanup page probe size. Default: 100");
+            Console.WriteLine("  --projection-roundtrip[=true|false]  Run opt-in projection snapshot/rebuild/state roundtrip");
+            Console.WriteLine("  --reuse-seeded[=true|false] Reuse existing --root dataset (requires --root, --keep, --projection-roundtrip)");
         }
 
         private sealed class Options
@@ -525,6 +611,8 @@ VALUES (
             public bool KeepDirectory;
             public int AttachDelaySeconds;
             public int ColdQueryLimit = 100;
+            public bool ProjectionRoundtrip;
+            public bool ReuseSeeded;
         }
 
         private readonly struct DatasetCounts

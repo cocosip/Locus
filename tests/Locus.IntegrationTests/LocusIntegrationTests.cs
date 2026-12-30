@@ -35,6 +35,9 @@ namespace Locus.IntegrationTests
                 .AddLocalVolume("vol-002", Path.Combine(_testDirectory, "volume2"), initialDelayMs: 0)
                 .WithMetadataDirectory(Path.Combine(_testDirectory, "metadata"))
                 .WithQuotaDirectory(Path.Combine(_testDirectory, "quota"))
+                .WithQueueEventJournalOptions(options => options.QueueDirectory = Path.Combine(_testDirectory, "queue"))
+                .WithFileWatcherConfigurationDirectory(Path.Combine(_testDirectory, "watchers"))
+                .WithSourceCleanupOptions(options => options.DatabasePath = Path.Combine(_testDirectory, "watchers", "source-cleanup.db"))
                 .WithRetryPolicy(policy =>
                 {
                     policy.MaxRetryCount = 3;

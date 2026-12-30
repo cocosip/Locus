@@ -22,10 +22,38 @@ namespace Locus.Storage
             _repository = repository ?? throw new ArgumentNullException(nameof(repository));
         }
 
-        /// <inheritdoc/>
-        public async Task<IDatabaseRebuildLockHandle> BeginDatabaseRebuildAsync(string tenantId, CancellationToken ct = default)
+        internal DirectoryQuotaRepository Repository => _repository;
+
+        internal async Task<int> ReconcileSnapshotCountsAsync(
+            string tenantId,
+            IEnumerable<KeyValuePair<string, int>> directoryCounts,
+            CancellationToken ct)
         {
-            var handle = await _repository.BeginDatabaseRebuildAsync(tenantId, ct).ConfigureAwait(false);
+            using (await _repository.BeginCountReconciliationAsync(tenantId, ct).ConfigureAwait(false))
+            {
+                return _repository.ReplaceProjectedCounts(tenantId, directoryCounts, ct);
+            }
+        }
+
+        /// <inheritdoc/>
+        public Task<IDatabaseRebuildLockHandle> BeginDatabaseRebuildAsync(string tenantId, CancellationToken ct = default)
+        {
+            // Must stay non-async: the repository registers the tenant lock bypass in the
+            // caller's execution context before awaiting, so it flows back to the caller.
+            return WrapHandleAsync(_repository.BeginDatabaseRebuildAsync(tenantId, ct));
+        }
+
+        internal Task<IDatabaseRebuildLockHandle> BeginCountReconciliationAsync(string tenantId, CancellationToken ct)
+        {
+            // Must stay non-async: the repository registers the tenant lock bypass in the
+            // caller's execution context before awaiting, so it flows back to the caller.
+            return WrapHandleAsync(_repository.BeginCountReconciliationAsync(tenantId, ct));
+        }
+
+        private static async Task<IDatabaseRebuildLockHandle> WrapHandleAsync(
+            Task<DirectoryQuotaRepository.DatabaseRebuildLockHandle> handleTask)
+        {
+            var handle = await handleTask.ConfigureAwait(false);
             return new DatabaseRebuildLockHandleAdapter(handle);
         }
 
@@ -44,7 +72,8 @@ namespace Locus.Storage
         /// <inheritdoc/>
         public async Task<IReadOnlyList<DirectoryQuota>> GetQuotaRowsAsync(string tenantId, CancellationToken ct = default)
         {
-            return (await _repository.GetAllAsync(tenantId, ct).ConfigureAwait(false)).ToList();
+            var rows = await _repository.GetAllAsync(tenantId, ct).ConfigureAwait(false);
+            return rows as IReadOnlyList<DirectoryQuota> ?? rows.ToList();
         }
 
         /// <inheritdoc/>

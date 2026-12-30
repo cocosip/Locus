@@ -481,7 +481,7 @@ namespace Locus.Storage
 
                 if (_queueEventJournal != null)
                 {
-                    QueueProjectionMetadataState.MarkAcceptedProjectionPending(metadata);
+                    QueueProjectionMetadataState.MarkAcceptedProjectionPending(metadata, (_tenantQuotaManager as TenantQuotaManager)?.ReservationOwner);
                     currentStage = "acceptance";
                     phaseStartedAt = Stopwatch.GetTimestamp();
                     await AppendAcceptedQueueEventAsync(metadata, ct).ConfigureAwait(false);

@@ -168,10 +168,21 @@ namespace Locus.Storage.Data
                 DatabasePath = dbPath
             };
 
-            _logger.LogWarning("Starting THREAD-SAFE metadata database rebuild for tenant {TenantId}. All operations will be BLOCKED.", tenantId);
+            _logger.LogWarning("Starting metadata database rebuild for tenant {TenantId}; rebuild work is serialized per tenant.", tenantId);
 
+            var stagedQueueRecoveryAttempted = false;
             try
             {
+                // The built-in projection service stages its rebuild and publishes it under the
+                // repository's tenant semaphore, so it must run before BeginDatabaseRebuildAsync
+                // takes that same nonreentrant semaphore.
+                if (_queueProjectionMaintenanceService is QueueEventProjectionService { SupportsStagedRebuild: true })
+                {
+                    stagedQueueRecoveryAttempted = true;
+                    if (await TryRebuildMetadataFromQueueAsync(tenantId, volumePaths, result, ct, propagateFailure: true).ConfigureAwait(false))
+                        return result;
+                }
+
                 // BeginDatabaseRebuildAsync acquires the exclusive tenant lock and returns a handle
                 // that releases the lock on Dispose. The using declaration inside this try block
                 // guarantees the lock is released when the block exits (normally or via exception),
@@ -186,7 +197,8 @@ namespace Locus.Storage.Data
                         tenantId);
                 }
 
-                if (await TryRebuildMetadataFromQueueAsync(tenantId, volumePaths, result, ct).ConfigureAwait(false))
+                if (!stagedQueueRecoveryAttempted
+                    && await TryRebuildMetadataFromQueueAsync(tenantId, volumePaths, result, ct).ConfigureAwait(false))
                     return result;
 
                 // Step 2: Scan physical files and rebuild metadata
@@ -312,11 +324,26 @@ namespace Locus.Storage.Data
                 DatabasePath = dbPath
             };
 
-            _logger.LogWarning("Starting THREAD-SAFE quota database rebuild for tenant {TenantId}. All operations will be BLOCKED.", tenantId);
+            _logger.LogWarning("Starting quota database rebuild for tenant {TenantId}; rebuild work is serialized per tenant.", tenantId);
             var rebuiltFromMetadata = false;
 
             try
             {
+                // Projection rebuild acquires the metadata tenant lock and reconciles quotas, so it
+                // must run before BeginDatabaseRebuildAsync takes the quota rebuild lock (ABBA).
+                if (_queueProjectionMaintenanceService != null)
+                {
+                    if (!await HasProjectedFilesAsync(tenantId, ct).ConfigureAwait(false))
+                    {
+                        _logger.LogInformation(
+                            "Projected metadata is empty for tenant {TenantId}; rebuilding queue projection before quota rebuild",
+                            tenantId);
+                        await _queueProjectionMaintenanceService
+                            .RebuildTenantAsync(tenantId, ct)
+                            .ConfigureAwait(false);
+                    }
+                }
+
                 // BeginDatabaseRebuildAsync acquires the exclusive tenant lock and returns a handle
                 // that releases the lock on Dispose. The using declaration inside this try block
                 // guarantees the lock is released when the block exits (normally or via exception),
@@ -337,23 +364,53 @@ namespace Locus.Storage.Data
                 }
                 else
                 {
-                    var expectedDirectoryCounts = BuildRecoveredDirectoryCountsFromPhysicalScan(tenantId, volumePaths, ct);
-                    var totalFileCount = expectedDirectoryCounts.Values.Sum();
+                    var totalFileCount = 0;
+                    var logicalDirectoryCount = 0;
+                    IEnumerable<KeyValuePair<string, int>> CountPhysicalScanEntries()
+                    {
+                        foreach (var entry in EnumerateRecoveredDirectoryCountsFromPhysicalScan(tenantId, volumePaths, ct))
+                        {
+                            totalFileCount = checked(totalFileCount + entry.Value);
+                            logicalDirectoryCount++;
+                            yield return entry;
+                        }
+                    }
 
                     try
                     {
-                        result.RecordsRebuilt = await ApplyRebuiltQuotaCountsAsync(
-                            tenantId,
-                            expectedDirectoryCounts,
-                            totalFileCount,
-                            ct).ConfigureAwait(false);
+                        if (_quotaMaintenanceStore is DirectoryQuotaRepositoryProjectionMaintenanceStore builtInQuotaMaintenanceStore)
+                        {
+                            result.RecordsRebuilt = builtInQuotaMaintenanceStore.Repository.ReplaceProjectedCounts(
+                                tenantId,
+                                CountPhysicalScanEntries(),
+                                ct);
+                            logicalDirectoryCount = Math.Max(0, result.RecordsRebuilt - 1);
+                        }
+                        else
+                        {
+                            var expectedDirectoryCounts = new Dictionary<string, int>(StringComparer.Ordinal);
+                            foreach (var entry in CountPhysicalScanEntries())
+                            {
+                                ct.ThrowIfCancellationRequested();
+                                expectedDirectoryCounts.TryGetValue(entry.Key, out var currentCount);
+                                expectedDirectoryCounts[entry.Key] = currentCount + entry.Value;
+                            }
+
+                            logicalDirectoryCount = expectedDirectoryCounts.Count;
+                            result.RecordsRebuilt = await ApplyRebuiltQuotaCountsAsync(
+                                tenantId,
+                                expectedDirectoryCounts,
+                                totalFileCount,
+                                ct).ConfigureAwait(false);
+                        }
+
                         result.Success = true;
 
                         _logger.LogInformation(
                             "Quota database rebuild completed for tenant {TenantId} from physical scan. TenantCount={TenantCount}, LogicalDirectories={LogicalDirectories}",
                             tenantId,
                             totalFileCount,
-                            expectedDirectoryCounts.Count);
+                            logicalDirectoryCount);
                     }
                     catch (Exception ex)
                     {
@@ -387,13 +444,11 @@ namespace Locus.Storage.Data
             return result;
         }
 
-        private Dictionary<string, int> BuildRecoveredDirectoryCountsFromPhysicalScan(
+        private IEnumerable<string> EnumerateRecoveredLogicalDirectoryPathsFromPhysicalScan(
             string tenantId,
             IEnumerable<string> volumePaths,
             CancellationToken ct)
         {
-            var directoryCounts = new Dictionary<string, int>(StringComparer.Ordinal);
-
             foreach (var volumePath in volumePaths)
             {
                 ct.ThrowIfCancellationRequested();
@@ -414,13 +469,36 @@ namespace Locus.Storage.Data
                         tenantPath,
                         filePath,
                         fileKey);
-                    directoryCounts[directoryPath] = directoryCounts.TryGetValue(directoryPath, out var currentCount)
-                        ? currentCount + 1
-                        : 1;
+                    yield return directoryPath;
                 }
             }
+        }
 
-            return directoryCounts;
+        private IEnumerable<KeyValuePair<string, int>> EnumerateRecoveredDirectoryCountsFromPhysicalScan(
+            string tenantId,
+            IEnumerable<string> volumePaths,
+            CancellationToken ct)
+        {
+            string? currentPath = null;
+            var currentCount = 0;
+
+            foreach (var directoryPath in EnumerateRecoveredLogicalDirectoryPathsFromPhysicalScan(tenantId, volumePaths, ct))
+            {
+                if (currentCount > 0 && string.Equals(directoryPath, currentPath, StringComparison.Ordinal))
+                {
+                    currentCount++;
+                    continue;
+                }
+
+                if (currentCount > 0)
+                    yield return new KeyValuePair<string, int>(currentPath!, currentCount);
+
+                currentPath = directoryPath;
+                currentCount = 1;
+            }
+
+            if (currentCount > 0)
+                yield return new KeyValuePair<string, int>(currentPath!, currentCount);
         }
 
         /// <summary>
@@ -548,7 +626,8 @@ namespace Locus.Storage.Data
             string tenantId,
             IEnumerable<string> volumePaths,
             DatabaseRebuildResult result,
-            CancellationToken ct)
+            CancellationToken ct,
+            bool propagateFailure = false)
         {
             if (_queueProjectionMaintenanceService == null)
                 return false;
@@ -577,7 +656,7 @@ namespace Locus.Storage.Data
                     projectionState.HasSnapshot);
                 return true;
             }
-            catch (Exception ex)
+            catch (Exception ex) when (!propagateFailure)
             {
                 _logger.LogWarning(
                     ex,
@@ -594,82 +673,141 @@ namespace Locus.Storage.Data
             DatabaseRebuildResult result,
             CancellationToken ct)
         {
-            try
+            var rawMetadataCount = 0;
+            var activeMetadataCount = 0;
+            var expectedDirectoryCounts = new Dictionary<string, int>(StringComparer.Ordinal);
+            var usedEmptyBuiltInSnapshot = false;
+
+            if (_projectionStore is MetadataRepositoryQueueProjectionStore groupStore
+                && _quotaMaintenanceStore is DirectoryQuotaRepositoryProjectionMaintenanceStore builtInQuotaMaintenanceStore)
             {
-                var metadataCount = await CountProjectedFilesAsync(tenantId, ct).ConfigureAwait(false);
-                if (metadataCount == 0 && _queueProjectionMaintenanceService != null)
+                MetadataRepository.ProjectionSnapshotRows? snapshot = null;
+                bool hasRows;
+                try
                 {
-                    var projectionState = await _queueProjectionMaintenanceService
-                        .RebuildTenantAsync(tenantId, ct)
-                        .ConfigureAwait(false);
-                    metadataCount = await CountProjectedFilesAsync(tenantId, ct).ConfigureAwait(false);
-
-                    if (metadataCount > 0)
-                    {
-                        _logger.LogInformation(
-                            "Recovered metadata from queue journal before quota rebuild for tenant {TenantId}. RebuiltRecords={Records}, LagBytes={LagBytes}, Snapshot={HasSnapshot}",
-                            tenantId,
-                            metadataCount,
-                            projectionState.LagBytes,
-                            projectionState.HasSnapshot);
-                    }
+                    snapshot = groupStore.Repository.OpenProjectionSnapshot(tenantId, ct);
+                    hasRows = snapshot.HasRows(ct);
                 }
-
-                if (metadataCount == 0)
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
                 {
-                    if (HasAnyPhysicalFilesForTenant(tenantId, volumePaths))
-                    {
-                        _logger.LogWarning(
-                            "Quota rebuild for tenant {TenantId} could not use metadata or queue recovery while physical files still exist; falling back to directory scan",
-                            tenantId);
-                        return false;
-                    }
-
-                    result.Success = true;
-                    result.RecordsRebuilt = 0;
-                    _logger.LogInformation(
-                        "Quota rebuild for tenant {TenantId} found no metadata and no physical files; treating as empty tenant",
+                    snapshot?.Dispose();
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    snapshot?.Dispose();
+                    _logger.LogWarning(
+                        ex,
+                        "Metadata-based quota recovery failed for tenant {TenantId}; falling back to directory scan",
                         tenantId);
-                    return true;
+                    result.Errors.Add($"Metadata-based quota recovery failed: {ex.Message}");
+                    return false;
                 }
 
-                // Streamed after the emptiness check above, so a tenant that has no metadata never
-                // pays for a second walk.
-                var expectedDirectoryCounts = new Dictionary<string, int>(StringComparer.Ordinal);
-                await foreach (var page in ProjectionPageScan
-                    .EnumerateAsync(_projectionStore, tenantId, ProjectionPageScan.DefaultPageSize, ct)
-                    .ConfigureAwait(false))
+                if (snapshot == null)
+                    return false;
+
+                using (snapshot)
                 {
-                    foreach (var metadata in page)
+                    if (hasRows)
                     {
-                        var directoryPath = DirectoryPathNormalizer.Normalize(metadata.DirectoryPath);
-                        expectedDirectoryCounts.TryGetValue(directoryPath, out var existingCount);
-                        expectedDirectoryCounts[directoryPath] = existingCount + 1;
+                        result.RecordsRebuilt = builtInQuotaMaintenanceStore.Repository.ReplaceProjectedCounts(
+                            tenantId,
+                            snapshot.ReadActiveQuotaGroups(ct),
+                            ct);
+                        result.Success = true;
+                        _logger.LogInformation(
+                            "Recovered quota database for tenant {TenantId} from projected metadata groups. RebuiltRecords={Records}",
+                            tenantId,
+                            result.RecordsRebuilt);
+                        return true;
                     }
                 }
 
-                result.RecordsRebuilt = await ApplyRebuiltQuotaCountsAsync(
-                    tenantId,
-                    expectedDirectoryCounts,
-                    metadataCount,
-                    ct).ConfigureAwait(false);
+                usedEmptyBuiltInSnapshot = true;
+            }
+
+            if (!usedEmptyBuiltInSnapshot)
+            {
+                try
+                {
+                    if (_projectionStore is MetadataRepositoryQueueProjectionStore metadataProjectionStore)
+                    {
+                        // One pinned snapshot provides both the raw emptiness count and the active quota
+                        // aggregation, and is disposed before quota rows are applied.
+                        using (var snapshot = metadataProjectionStore.Repository.OpenProjectionSnapshot(tenantId, ct))
+                        {
+                            activeMetadataCount = snapshot.AccumulateActiveQuotas(expectedDirectoryCounts, ct, out rawMetadataCount);
+                        }
+                    }
+                    else
+                    {
+                        await foreach (var page in ProjectionPageScan
+                            .EnumerateAsync(_projectionStore, tenantId, ProjectionPageScan.DefaultPageSize, ct)
+                            .ConfigureAwait(false))
+                        {
+                            foreach (var metadata in page)
+                            {
+                                ct.ThrowIfCancellationRequested();
+                                rawMetadataCount = checked(rawMetadataCount + 1);
+
+                                if (!ActiveQuotaMetadata.CountsTowardActiveQuota(metadata))
+                                    continue;
+
+                                activeMetadataCount = checked(activeMetadataCount + 1);
+                                var directoryPath = DirectoryPathNormalizer.Normalize(metadata.DirectoryPath);
+                                expectedDirectoryCounts.TryGetValue(directoryPath, out var existingCount);
+                                expectedDirectoryCounts[directoryPath] = checked(existingCount + 1);
+                            }
+                        }
+                    }
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogWarning(
+                        ex,
+                        "Metadata-based quota recovery failed for tenant {TenantId}; falling back to directory scan",
+                        tenantId);
+                    result.Errors.Add($"Metadata-based quota recovery failed: {ex.Message}");
+                    return false;
+                }
+            }
+
+            if (rawMetadataCount == 0)
+            {
+                if (HasAnyPhysicalFilesForTenant(tenantId, volumePaths))
+                {
+                    _logger.LogWarning(
+                        "Quota rebuild for tenant {TenantId} could not use metadata or queue recovery while physical files still exist; falling back to directory scan",
+                        tenantId);
+                    return false;
+                }
+
                 result.Success = true;
+                result.RecordsRebuilt = 0;
                 _logger.LogInformation(
-                    "Recovered quota database for tenant {TenantId} from projected metadata. RebuiltRecords={Records}, MetadataRecords={MetadataRecords}",
-                    tenantId,
-                    result.RecordsRebuilt,
-                    metadataCount);
+                    "Quota rebuild for tenant {TenantId} found no metadata and no physical files; treating as empty tenant",
+                    tenantId);
                 return true;
             }
-            catch (Exception ex)
-            {
-                _logger.LogWarning(
-                    ex,
-                    "Metadata-based quota recovery failed for tenant {TenantId}; falling back to directory scan",
-                    tenantId);
-                result.Errors.Add($"Metadata-based quota recovery failed: {ex.Message}");
-                return false;
-            }
+
+            result.RecordsRebuilt = await ApplyRebuiltQuotaCountsAsync(
+                tenantId,
+                expectedDirectoryCounts,
+                activeMetadataCount,
+                ct).ConfigureAwait(false);
+            result.Success = true;
+            _logger.LogInformation(
+                "Recovered quota database for tenant {TenantId} from projected metadata. RebuiltRecords={Records}, MetadataRecords={MetadataRecords}, ActiveMetadataRecords={ActiveMetadataRecords}",
+                tenantId,
+                result.RecordsRebuilt,
+                rawMetadataCount,
+                activeMetadataCount);
+            return true;
         }
 
         /// <summary>
@@ -677,6 +815,12 @@ namespace Locus.Storage.Data
         /// </summary>
         private async Task<int> CountProjectedFilesAsync(string tenantId, CancellationToken ct)
         {
+            if (_projectionStore is MetadataRepositoryQueueProjectionStore metadataProjectionStore)
+            {
+                using var snapshot = metadataProjectionStore.Repository.OpenProjectionSnapshot(tenantId, ct);
+                return snapshot.CountRows(ct);
+            }
+
             var count = 0;
             await foreach (var page in ProjectionPageScan
                 .EnumerateAsync(_projectionStore, tenantId, ProjectionPageScan.DefaultPageSize, ct)
@@ -688,31 +832,50 @@ namespace Locus.Storage.Data
             return count;
         }
 
+        private async Task<bool> HasProjectedFilesAsync(string tenantId, CancellationToken ct)
+        {
+            if (_projectionStore is MetadataRepositoryQueueProjectionStore metadataProjectionStore)
+            {
+                using var snapshot = metadataProjectionStore.Repository.OpenProjectionSnapshot(tenantId, ct);
+                return snapshot.HasRows(ct);
+            }
+
+            await foreach (var page in ProjectionPageScan
+                .EnumerateAsync(_projectionStore, tenantId, ProjectionPageScan.DefaultPageSize, ct)
+                .ConfigureAwait(false))
+            {
+                if (page.Count > 0)
+                    return true;
+            }
+
+            return false;
+        }
+
         private async Task<int> ApplyRebuiltQuotaCountsAsync(
             string tenantId,
-            IReadOnlyDictionary<string, int> expectedDirectoryCounts,
+            Dictionary<string, int> expectedDirectoryCounts,
             int totalFileCount,
             CancellationToken ct)
         {
-            var existingDirectoryQuotas = (await _quotaMaintenanceStore.GetQuotaRowsAsync(tenantId, ct).ConfigureAwait(false))
-                .Where(quota => !string.IsNullOrWhiteSpace(quota.DirectoryPath)
-                    && !string.Equals(quota.DirectoryPath, tenantId, StringComparison.Ordinal))
-                .ToDictionary(quota => quota.DirectoryPath, quota => quota, StringComparer.Ordinal);
+            var existingDirectoryQuotas = await _quotaMaintenanceStore.GetQuotaRowsAsync(tenantId, ct).ConfigureAwait(false);
 
-            var knownDirectoryPaths = new HashSet<string>(existingDirectoryQuotas.Keys, StringComparer.Ordinal);
-            foreach (var directoryPath in expectedDirectoryCounts.Keys)
-                knownDirectoryPaths.Add(directoryPath);
-
-            foreach (var directoryPath in knownDirectoryPaths)
+            foreach (var existingQuota in existingDirectoryQuotas)
             {
+                var directoryPath = existingQuota.DirectoryPath;
+                if (string.IsNullOrWhiteSpace(directoryPath)
+                    || string.Equals(directoryPath, tenantId, StringComparison.Ordinal))
+                    continue;
+
                 ct.ThrowIfCancellationRequested();
 
-                var expectedDirectoryCount = expectedDirectoryCounts.TryGetValue(directoryPath, out var count)
-                    ? count
-                    : 0;
+                var expectedDirectoryCount = 0;
+                if (expectedDirectoryCounts.TryGetValue(directoryPath, out var expectedCount))
+                {
+                    expectedDirectoryCount = expectedCount;
+                    expectedDirectoryCounts.Remove(directoryPath);
+                }
 
                 if (expectedDirectoryCount == 0
-                    && existingDirectoryQuotas.TryGetValue(directoryPath, out var existingQuota)
                     && !HasExplicitQuotaLimit(existingQuota))
                 {
                     await _quotaMaintenanceStore.RemoveQuotaAsync(tenantId, directoryPath, ct).ConfigureAwait(false);
@@ -723,6 +886,17 @@ namespace Locus.Storage.Data
                     tenantId,
                     directoryPath,
                     expectedDirectoryCount,
+                    ct).ConfigureAwait(false);
+            }
+
+            foreach (var expected in expectedDirectoryCounts)
+            {
+                ct.ThrowIfCancellationRequested();
+
+                await _quotaMaintenanceStore.SetProjectedCountForRebuildAsync(
+                    tenantId,
+                    expected.Key,
+                    expected.Value,
                     ct).ConfigureAwait(false);
             }
 
@@ -740,7 +914,9 @@ namespace Locus.Storage.Data
             if (quota == null)
                 throw new ArgumentNullException(nameof(quota));
 
-            return quota.MaxCount > 0;
+            // Disabled rows with MaxCount == 0 are still configured quotas and must survive a
+            // non-destructive rebuild; only untouched enabled/unlimited rows are stale.
+            return quota.MaxCount > 0 || !quota.Enabled;
         }
 
         private bool HasAnyPhysicalFilesForTenant(string tenantId, IEnumerable<string> volumePaths)

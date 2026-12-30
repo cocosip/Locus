@@ -265,7 +265,7 @@ namespace Locus.Storage.Tests
             {
                 WatcherId = "slow",
                 Enabled = true,
-                PollingInterval = TimeSpan.FromSeconds(1),
+                PollingInterval = TimeSpan.FromSeconds(5),
                 WatchPath = "/watch/slow"
             };
 
@@ -279,9 +279,10 @@ namespace Locus.Storage.Tests
                     TimeSpan.FromSeconds(2),
                     "Timed out waiting for initial watcher scan.");
 
+                // The 2s deadline must stay before the second slow scan even under load.
                 await WaitUntilAsync(
                     () => GetCount(scanCounts, "fast") >= 4,
-                    TimeSpan.FromMilliseconds(700),
+                    TimeSpan.FromSeconds(2),
                     "Timed out waiting for fast watcher to scan repeatedly.");
             }
             finally

@@ -13,6 +13,7 @@ namespace Locus.Storage
     public sealed class MetadataRepositoryQueueProjectionStore : IQueueProjectionStore, IProjectionSnapshotSource, IQueueProjectionBatchStore, IQueueProjectionRecoveryStore, IQueueProjectionKeysetStore
     {
         private readonly MetadataRepository _repository;
+        internal MetadataRepository Repository => _repository;
 
         /// <summary>
         /// Initializes a new instance of the <see cref="MetadataRepositoryQueueProjectionStore"/> class.

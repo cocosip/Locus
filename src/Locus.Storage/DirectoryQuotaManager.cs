@@ -18,6 +18,28 @@ namespace Locus.Storage
         private readonly ILogger<DirectoryQuotaManager> _logger;
         private readonly ConcurrentDictionary<string, ConcurrentDictionary<string, DirectoryQuotaState>> _states;
 
+        internal DirectoryQuotaRepository? BuiltInRepository { get; }
+
+        internal async Task ConsumeRebuiltReservationsAsync(string tenantId, string directoryPath, int count)
+        {
+            if (count <= 0
+                || !_states.TryGetValue(tenantId, out var tenantStates)
+                || !tenantStates.TryGetValue(DirectoryPathNormalizer.Normalize(directoryPath), out var state))
+            {
+                return;
+            }
+
+            await state.Gate.WaitAsync().ConfigureAwait(false);
+            try
+            {
+                state.ReservationCount = Math.Max(0, state.ReservationCount - count);
+            }
+            finally
+            {
+                state.Gate.Release();
+            }
+        }
+
         /// <summary>
         /// Initializes a new instance of the <see cref="DirectoryQuotaManager"/> class.
         /// </summary>
@@ -28,6 +50,7 @@ namespace Locus.Storage
             _quotaStore = quotaStore ?? throw new ArgumentNullException(nameof(quotaStore));
             _logger = logger ?? throw new ArgumentNullException(nameof(logger));
             _states = new ConcurrentDictionary<string, ConcurrentDictionary<string, DirectoryQuotaState>>(StringComparer.Ordinal);
+            BuiltInRepository = (quotaStore as DirectoryQuotaRepositoryProjectionStore)?.Repository;
         }
 
         /// <summary>
@@ -357,11 +380,23 @@ namespace Locus.Storage
 
             try
             {
+                // Capture the maintenance generation before any load. A rebuild bumps it before
+                // releasing its tenant gate, so a load racing with maintenance observes either the
+                // old generation (reloaded next time) or the new one (fresh data).
+                var generation = BuiltInRepository?.GetMaintenanceGeneration(tenantId) ?? 0L;
                 if (!state.Initialized)
                 {
                     var snapshot = await _quotaStore.GetOrCreateQuotaAsync(tenantId, directoryPath, ct).ConfigureAwait(false);
                     state.ProjectedCount = snapshot.CurrentCount;
+                    state.Generation = generation;
                     state.Initialized = true;
+                }
+                else if (state.Generation != generation)
+                {
+                    // Stale after maintenance: reload projected count (removed means 0); leave reservations intact.
+                    var quota = await _quotaStore.GetQuotaAsync(tenantId, directoryPath, ct).ConfigureAwait(false);
+                    state.ProjectedCount = quota?.CurrentCount ?? 0;
+                    state.Generation = generation;
                 }
 
                 return state;
@@ -390,6 +425,8 @@ namespace Locus.Storage
             public int ReservationCount { get; set; }
 
             public bool Initialized { get; set; }
+
+            public long Generation { get; set; }
         }
     }
 }

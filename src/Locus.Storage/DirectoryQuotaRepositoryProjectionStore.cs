@@ -12,6 +12,8 @@ namespace Locus.Storage
     {
         private readonly DirectoryQuotaRepository _repository;
 
+        internal DirectoryQuotaRepository Repository => _repository;
+
         /// <summary>
         /// Initializes a new instance of the <see cref="DirectoryQuotaRepositoryProjectionStore"/> class.
         /// </summary>

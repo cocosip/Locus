@@ -115,6 +115,9 @@ namespace Locus.IntegrationTests
                 builder
                     .WithMetadataDirectory(Path.Combine(root, "metadata"))
                     .WithQuotaDirectory(Path.Combine(root, "quota"))
+                    .WithQueueEventJournalOptions(options => options.QueueDirectory = Path.Combine(root, "queue"))
+                    .WithFileWatcherConfigurationDirectory(Path.Combine(root, "watchers"))
+                    .WithSourceCleanupOptions(options => options.DatabasePath = Path.Combine(root, "watchers", "source-cleanup.db"))
                     .DisableBackgroundCleanup();
                 configure(builder);
             });

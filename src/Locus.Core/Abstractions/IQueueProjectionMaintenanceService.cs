@@ -10,7 +10,8 @@ namespace Locus.Core.Abstractions
     public interface IQueueProjectionMaintenanceService
     {
         /// <summary>
-        /// Gets the current projection state for a tenant journal.
+        /// Gets the current projection state for a tenant journal, completing any pending
+        /// projection completion first (which may reconcile quota counts and persist the cursor).
         /// </summary>
         Task<QueueProjectionTenantState> GetTenantStateAsync(string tenantId, CancellationToken ct = default);
 
@@ -25,9 +26,8 @@ namespace Locus.Core.Abstractions
         Task<QueueProjectionTenantState> SnapshotTenantAsync(string tenantId, CancellationToken ct = default);
 
         /// <summary>
-        /// Rebuilds the tenant projection by clearing projected metadata, resetting the cursor,
-        /// restoring the latest snapshot when available, replaying the remaining journal tail,
-        /// and reconciling quota counters.
+        /// Rebuilds the tenant projection from available snapshot and journal data,
+        /// and reconciles quota counters.
         /// </summary>
         Task<QueueProjectionTenantState> RebuildTenantAsync(string tenantId, CancellationToken ct = default);
     }

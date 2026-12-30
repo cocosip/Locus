@@ -3,10 +3,12 @@ using System.Collections.Generic;
 using System.IO;
 using System.IO.Abstractions;
 using System.Linq;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using Locus.Core.Abstractions;
 using Locus.Core.Models;
+using Locus.Storage;
 using Locus.Storage.Data;
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Logging;
@@ -345,6 +347,156 @@ namespace Locus.Storage.Tests
             Assert.Equal(1, result.RecordsRebuilt);
             projectionMaintenance.Verify(x => x.RebuildTenantAsync(tenantId, It.IsAny<CancellationToken>()), Times.Once);
             Assert.Single(await _metadataRepository.GetByTenantAsync(tenantId, default));
+        }
+
+        [Fact]
+        public async Task RebuildMetadataDatabaseAsync_StagedQueueRecoveryFailure_PreservesOriginalRowAndSkipsDestructiveFallback()
+        {
+            var tenantId = $"tenant-staged-fail-{Guid.NewGuid():N}";
+            var queueDirectory = Path.Combine(_volumePath, "queue-staged-fail");
+
+            await _metadataRepository.AddOrUpdateAsync(new FileMetadata
+            {
+                FileKey = "existing-file",
+                TenantId = tenantId,
+                VolumeId = "vol-001",
+                PhysicalPath = Path.Combine(_volumePath, tenantId, "existing.dcm"),
+                DirectoryPath = "/incoming",
+                FileSize = 3,
+                Status = FileProcessingStatus.Pending,
+                CreatedAt = DateTime.UtcNow
+            }, default);
+
+            var journal = new Mock<IQueueEventJournal>(MockBehavior.Strict);
+            journal
+                .Setup(x => x.GetBaseOffsetAsync(tenantId, It.IsAny<CancellationToken>()))
+                .ReturnsAsync(50);
+            journal
+                .Setup(x => x.GetTailOffsetAsync(tenantId, It.IsAny<CancellationToken>()))
+                .ReturnsAsync(100);
+
+            using var projectionService = CreateQueueProjectionService(_metadataRepository, journal.Object, queueDirectory);
+            var recoveryService = new DatabaseRecoveryService(
+                _metadataRepository,
+                _quotaRepository,
+                _fileSystem,
+                _logger.Object,
+                _metadataDir,
+                _quotaDir,
+                queueProjectionMaintenanceService: projectionService);
+
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            var result = await recoveryService.RebuildMetadataDatabaseAsync(
+                tenantId,
+                new[] { _volumePath },
+                timeout.Token);
+
+            Assert.False(result.Success);
+            Assert.Null(result.BackupPath);
+            Assert.NotEmpty(result.Errors);
+            Assert.True(_fileSystem.File.Exists(Path.Combine(_metadataDir, tenantId, "metadata.db")));
+
+            var remaining = await _metadataRepository.GetAsync(tenantId, "existing-file", default);
+            Assert.NotNull(remaining);
+            Assert.Equal("/incoming", remaining!.DirectoryPath);
+            journal.VerifyAll();
+        }
+
+        [Fact]
+        public async Task RebuildMetadataDatabaseAsync_StagedQueueRecoveryWithValidSnapshot_RebuildsWithoutLockRecursion()
+        {
+            var tenantId = $"tenant-staged-ok-{Guid.NewGuid():N}";
+            var queueDirectory = Path.Combine(_volumePath, "queue-staged-ok");
+            var tenantQueueDirectory = Path.Combine(queueDirectory, tenantId);
+            _fileSystem.Directory.CreateDirectory(tenantQueueDirectory);
+
+            await _metadataRepository.AddOrUpdateAsync(new FileMetadata
+            {
+                FileKey = "original-file",
+                TenantId = tenantId,
+                VolumeId = "vol-001",
+                PhysicalPath = Path.Combine(_volumePath, tenantId, "original.dcm"),
+                DirectoryPath = "/original",
+                FileSize = 3,
+                Status = FileProcessingStatus.Pending,
+                CreatedAt = DateTime.UtcNow
+            }, default);
+
+            var snapshotPath = Path.Combine(_volumePath, tenantId, "snapshot-file.dcm");
+            var snapshot = JsonSerializer.Serialize(new
+            {
+                tenantId,
+                createdAtUtc = DateTime.UtcNow,
+                cursorOffset = 50L,
+                files = new[]
+                {
+                    new
+                    {
+                        fileKey = "snapshot-file",
+                        tenantId,
+                        volumeId = "vol-001",
+                        physicalPath = snapshotPath,
+                        directoryPath = "/snapshot",
+                        fileSize = 7L,
+                        createdAt = DateTime.UtcNow,
+                        status = (int)FileProcessingStatus.Pending
+                    }
+                }
+            });
+            _fileSystem.File.WriteAllText(
+                Path.Combine(tenantQueueDirectory, "projection.snapshot.json"),
+                snapshot);
+
+            var journal = new Mock<IQueueEventJournal>(MockBehavior.Strict);
+            journal
+                .Setup(x => x.GetBaseOffsetAsync(tenantId, It.IsAny<CancellationToken>()))
+                .ReturnsAsync(50);
+            journal
+                .Setup(x => x.GetTailOffsetAsync(tenantId, It.IsAny<CancellationToken>()))
+                .ReturnsAsync(100);
+            journal
+                .Setup(x => x.ReadBatchAsync(tenantId, 50, It.IsAny<int>(), It.IsAny<CancellationToken>()))
+                .ReturnsAsync(new QueueEventReadBatch(Array.Empty<QueueEventRecord>(), 100, reachedEndOfFile: true));
+
+            using var projectionService = CreateQueueProjectionService(_metadataRepository, journal.Object, queueDirectory);
+            var recoveryService = new DatabaseRecoveryService(
+                _metadataRepository,
+                _quotaRepository,
+                _fileSystem,
+                _logger.Object,
+                _metadataDir,
+                _quotaDir,
+                queueProjectionMaintenanceService: projectionService);
+
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            var result = await recoveryService.RebuildMetadataDatabaseAsync(
+                tenantId,
+                new[] { _volumePath },
+                timeout.Token);
+
+            Assert.True(result.Success);
+            Assert.False(timeout.IsCancellationRequested);
+            Assert.Null(result.BackupPath);
+            Assert.Equal(1, result.RecordsRebuilt);
+            var remaining = Assert.Single(await _metadataRepository.GetByTenantAsync(tenantId, default));
+            Assert.Equal("snapshot-file", remaining.FileKey);
+            Assert.Equal("/snapshot", remaining.DirectoryPath);
+            journal.VerifyAll();
+        }
+
+        private QueueEventProjectionService CreateQueueProjectionService(
+            MetadataRepository metadataRepository,
+            IQueueEventJournal journal,
+            string queueDirectory)
+        {
+            return new QueueEventProjectionService(
+                journal,
+                metadataRepository,
+                new Mock<ITenantQuotaManager>().Object,
+                new Mock<IDirectoryQuotaManager>().Object,
+                _fileSystem,
+                new QueueEventJournalOptions { QueueDirectory = queueDirectory },
+                new Mock<ILogger<QueueEventProjectionService>>().Object);
         }
 
         [Fact]
@@ -871,6 +1023,21 @@ namespace Locus.Storage.Tests
         }
 
         [Fact]
+        public async Task BeginDatabaseRebuildAsync_AllowsNestedCountReconciliationAndQuotaRemoval()
+        {
+            var tenantId = $"tenant-rebuild-lock-{Guid.NewGuid().ToString("N").Substring(0, 8)}";
+            var adapter = new DirectoryQuotaRepositoryProjectionMaintenanceStore(_quotaRepository);
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+
+            using var outer = await adapter.BeginDatabaseRebuildAsync(tenantId, timeout.Token);
+            using var nested = await adapter.BeginCountReconciliationAsync(tenantId, timeout.Token);
+            var removed = await adapter.RemoveQuotaAsync(tenantId, "/docs", timeout.Token);
+
+            Assert.False(timeout.IsCancellationRequested);
+            Assert.False(removed);
+        }
+
+        [Fact]
         public async Task RebuildQuotaDatabaseAsync_SynchronizesAtomicCounterState()
         {
             // Arrange
@@ -1109,6 +1276,173 @@ namespace Locus.Storage.Tests
             // Assert
             Assert.True(result.Success);
             Assert.Equal(0, result.RecordsRebuilt);
+        }
+
+        [Fact]
+        public async Task RebuildQuotaDatabaseAsync_WaitsForProjectionGateBeforeAcquiringQuotaLock()
+        {
+            var tenantId = $"tenant-lock-order-{_testId}";
+            await _quotaRepository.SetCurrentCountAsync(tenantId, tenantId, 1);
+
+            var baseGate = new TaskCompletionSource<long>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var journal = new Mock<IQueueEventJournal>(MockBehavior.Strict);
+            journal
+                .Setup(x => x.GetBaseOffsetAsync(tenantId, It.IsAny<CancellationToken>()))
+                .Returns(baseGate.Task);
+            journal
+                .Setup(x => x.GetTailOffsetAsync(tenantId, It.IsAny<CancellationToken>()))
+                .ReturnsAsync(0L);
+
+            var quotaMaintenanceStore = new DirectoryQuotaRepositoryProjectionMaintenanceStore(_quotaRepository);
+            using var projection = new QueueEventProjectionService(
+                journal.Object,
+                _metadataRepository,
+                new Mock<ITenantQuotaManager>().Object,
+                new Mock<IDirectoryQuotaManager>().Object,
+                _fileSystem,
+                new QueueEventJournalOptions
+                {
+                    QueueDirectory = Path.Combine(_volumePath, "queue"),
+                    EnableAutomaticSnapshots = false,
+                    EnableCompaction = false,
+                },
+                new Mock<ILogger<QueueEventProjectionService>>().Object,
+                quotaMaintenanceStore: quotaMaintenanceStore);
+            var recovery = new DatabaseRecoveryService(
+                _metadataRepository,
+                _quotaRepository,
+                _fileSystem,
+                _logger.Object,
+                _metadataDir,
+                _quotaDir,
+                queueProjectionMaintenanceService: projection,
+                quotaMaintenanceStore: quotaMaintenanceStore);
+
+            using var cts = new CancellationTokenSource();
+            var first = projection.RebuildTenantAsync(tenantId, cts.Token);
+            var second = recovery.RebuildQuotaDatabaseAsync(tenantId, new[] { _volumePath }, cts.Token);
+            try
+            {
+                Assert.False(first.IsCompleted);
+                Assert.False(second.IsCompleted);
+                Assert.Empty(_fileSystem.Directory.GetFiles(
+                    Path.Combine(_quotaDir, tenantId),
+                    "quotas.db.corrupted.*"));
+
+                baseGate.TrySetResult(0L);
+                await Task.WhenAll(first, second).WaitAsync(TimeSpan.FromSeconds(10));
+                Assert.NotNull(await first);
+                var recoveryResult = await second;
+                Assert.True(recoveryResult.Success, string.Join("; ", recoveryResult.Errors));
+            }
+            finally
+            {
+                baseGate.TrySetResult(0L);
+                cts.Cancel();
+                try
+                {
+                    await Task.WhenAll(first, second).WaitAsync(TimeSpan.FromSeconds(10));
+                }
+                catch
+                {
+                }
+            }
+        }
+
+        [Theory]
+        [InlineData(false, 0)]
+        [InlineData(true, 1)]
+        public async Task RebuildQuotaDatabaseAsync_WithoutCleanupCallback_CountsOnlyActiveMetadataForLiveQuotas(
+            bool includeCompleted,
+            int expectedLiveCount)
+        {
+            var tenantId = $"tenant-active-quota-{Guid.NewGuid():N}";
+            const string directoryPath = "/docs/";
+
+            await AddQuotaMetadataAsync(tenantId, "dead-lettered-file", directoryPath, FileProcessingStatus.DeadLettered);
+            await AddQuotaMetadataAsync(tenantId, "delete-succeeded-file", directoryPath, FileProcessingStatus.DeleteSucceeded);
+            if (includeCompleted)
+                await AddQuotaMetadataAsync(tenantId, "completed-file", directoryPath, FileProcessingStatus.Completed);
+
+            var docsPath = Path.Combine(_volumePath, tenantId, directoryPath.Trim('/'));
+            _fileSystem.Directory.CreateDirectory(docsPath);
+            _fileSystem.File.WriteAllText(Path.Combine(docsPath, "dead-lettered-file.dcm"), "dcm");
+
+            var normalizedDirectoryPath = DirectoryPathNormalizer.Normalize(directoryPath);
+            var tenantQuotaManager = new TenantQuotaManager(_quotaRepository, new Mock<ILogger<TenantQuotaManager>>().Object);
+            var directoryQuotaManager = new DirectoryQuotaManager(_quotaRepository, new Mock<ILogger<DirectoryQuotaManager>>().Object);
+            await tenantQuotaManager.SetFileCountAsync(tenantId, 5, CancellationToken.None);
+            await directoryQuotaManager.SetFileCountAsync(tenantId, normalizedDirectoryPath, 5, CancellationToken.None);
+
+            var result = await _recoveryService.RebuildQuotaDatabaseAsync(
+                tenantId,
+                new[] { _volumePath },
+                CancellationToken.None);
+
+            Assert.True(result.Success);
+            var tenantQuota = await _quotaRepository.GetAsync(tenantId, tenantId, CancellationToken.None);
+            Assert.NotNull(tenantQuota);
+            var directoryQuota = await _quotaRepository.GetAsync(
+                tenantId,
+                normalizedDirectoryPath,
+                CancellationToken.None);
+            Assert.Equal(expectedLiveCount, tenantQuota!.CurrentCount);
+            Assert.Equal(expectedLiveCount, directoryQuota?.CurrentCount ?? 0);
+            Assert.Equal(expectedLiveCount, await tenantQuotaManager.GetFileCountAsync(tenantId, CancellationToken.None));
+            Assert.Equal(expectedLiveCount, await directoryQuotaManager.GetFileCountAsync(tenantId, normalizedDirectoryPath, CancellationToken.None));
+        }
+
+        [Fact]
+        public async Task RebuildQuotaDatabaseAsync_WhenPreflightQueueProjectionRebuildThrows_LeavesQuotaIntactWithoutBackup()
+        {
+            var tenantId = $"tenant-preflight-failure-{Guid.NewGuid():N}";
+            await _quotaRepository.SetCurrentCountAsync(tenantId, tenantId, 3);
+
+            var projection = new Mock<IQueueProjectionMaintenanceService>();
+            projection
+                .Setup(x => x.RebuildTenantAsync(tenantId, It.IsAny<CancellationToken>()))
+                .ThrowsAsync(new InvalidOperationException("preflight projection failure"));
+
+            var recovery = new DatabaseRecoveryService(
+                _metadataRepository,
+                _quotaRepository,
+                _fileSystem,
+                _logger.Object,
+                _metadataDir,
+                _quotaDir,
+                queueProjectionMaintenanceService: projection.Object);
+
+            var result = await recovery.RebuildQuotaDatabaseAsync(
+                tenantId,
+                new[] { _volumePath },
+                CancellationToken.None);
+
+            Assert.False(result.Success);
+            var tenantQuota = await _quotaRepository.GetAsync(tenantId, tenantId, CancellationToken.None);
+            Assert.NotNull(tenantQuota);
+            Assert.Equal(3, tenantQuota!.CurrentCount);
+            Assert.Empty(_fileSystem.Directory.GetFiles(
+                Path.Combine(_quotaDir, tenantId),
+                "quotas.db.corrupted.*"));
+        }
+
+        private Task AddQuotaMetadataAsync(
+            string tenantId,
+            string fileKey,
+            string directoryPath,
+            FileProcessingStatus status)
+        {
+            return _metadataRepository.AddOrUpdateAsync(new FileMetadata
+            {
+                FileKey = fileKey,
+                TenantId = tenantId,
+                VolumeId = "vol-001",
+                PhysicalPath = Path.Combine(_volumePath, tenantId, directoryPath.Trim('/'), fileKey + ".dcm"),
+                DirectoryPath = directoryPath,
+                FileSize = 3,
+                Status = status,
+                CreatedAt = DateTime.UtcNow
+            }, default);
         }
     }
 }
