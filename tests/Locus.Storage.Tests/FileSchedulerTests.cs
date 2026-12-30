@@ -723,6 +723,116 @@ namespace Locus.Storage.Tests
                 Times.Never);
         }
 
+        [Theory]
+        [InlineData("matching")]
+        [InlineData("foreign")]
+        [InlineData("missing")]
+        [InlineData("matching-in-flight")]
+        public async Task CleanupOrphanedMetadataAsync_PendingAcceptedConsumesOnlyMatchingBuiltInOwnerReservation(string ownerCase)
+        {
+            const string tenantId = "tenant-001";
+            const string directoryPath = "/accepted";
+            const int tenantProjectedCount = 2;
+            const int directoryProjectedCount = 3;
+            var quotaDir = Path.Combine(_metadataDir, "quota-owner");
+            _fileSystem.Directory.CreateDirectory(quotaDir);
+            using var quotaRepository = new DirectoryQuotaRepository(
+                _fileSystem,
+                new Mock<ILogger<DirectoryQuotaRepository>>().Object,
+                quotaDir,
+                enableBackgroundFlush: false);
+            var tenantQuotaManager = new TenantQuotaManager(
+                quotaRepository,
+                new Mock<ILogger<TenantQuotaManager>>().Object);
+            var directoryQuotaManager = new DirectoryQuotaManager(
+                quotaRepository,
+                new Mock<ILogger<DirectoryQuotaManager>>().Object);
+
+            for (var i = 0; i < tenantProjectedCount; i++)
+                await tenantQuotaManager.ApplyAcceptedProjectionAsync(tenantId, CancellationToken.None);
+            await tenantQuotaManager.IncrementFileCountAsync(tenantId, CancellationToken.None);
+            for (var i = 0; i < directoryProjectedCount; i++)
+                await directoryQuotaManager.ApplyAcceptedProjectionAsync(tenantId, directoryPath, CancellationToken.None);
+            await directoryQuotaManager.IncrementFileCountAsync(tenantId, directoryPath, CancellationToken.None);
+
+            var fileKey = "orphan-pending-accepted-owner";
+            var metadata = new FileMetadata
+            {
+                FileKey = fileKey,
+                TenantId = tenantId,
+                PhysicalPath = Path.Combine(_metadataDir, "missing-pending-accepted-owner.txt"),
+                DirectoryPath = directoryPath,
+                Status = FileProcessingStatus.Pending,
+                CreatedAt = DateTime.UtcNow
+            };
+            var owner = ownerCase switch
+            {
+                "matching" or "matching-in-flight" => tenantQuotaManager.ReservationOwner,
+                "foreign" => Guid.NewGuid().ToString("N"),
+                _ => null
+            };
+            QueueProjectionMetadataState.MarkAcceptedProjectionPending(metadata, owner);
+            await _repository.AddOrUpdateAsync(metadata, CancellationToken.None);
+
+            var scheduler = new FileScheduler(
+                _repository,
+                _fileSystem,
+                _logger.Object,
+                tenantQuotaManager: tenantQuotaManager,
+                directoryQuotaManager: directoryQuotaManager,
+                allowLegacyNonJournalMode: true);
+
+            var exactInFlight = ownerCase == "matching-in-flight";
+            if (exactInFlight)
+                tenantQuotaManager.BeginAcceptedProjectionInFlight(tenantId, fileKey);
+
+            try
+            {
+                var removed = await scheduler.CleanupOrphanedMetadataAsync(CancellationToken.None);
+
+                if (exactInFlight)
+                {
+                    Assert.Equal(0, removed);
+                    Assert.NotNull(await _repository.GetAsync(tenantId, fileKey, CancellationToken.None));
+                    Assert.Equal(
+                        tenantProjectedCount + 1,
+                        await tenantQuotaManager.GetFileCountAsync(tenantId, CancellationToken.None));
+                    Assert.Equal(
+                        tenantProjectedCount,
+                        (await quotaRepository.GetAsync(tenantId, tenantId, CancellationToken.None))!.CurrentCount);
+                    Assert.Equal(
+                        directoryProjectedCount + 1,
+                        await directoryQuotaManager.GetFileCountAsync(tenantId, directoryPath, CancellationToken.None));
+                    Assert.Equal(
+                        directoryProjectedCount,
+                        (await quotaRepository.GetAsync(tenantId, directoryPath, CancellationToken.None))!.CurrentCount);
+                }
+                else
+                {
+                    Assert.Equal(1, removed);
+                    Assert.Null(await _repository.GetAsync(tenantId, fileKey, CancellationToken.None));
+                    var remainingReservations = ownerCase == "matching" ? 0 : 1;
+                    Assert.Equal(
+                        tenantProjectedCount + remainingReservations,
+                        await tenantQuotaManager.GetFileCountAsync(tenantId, CancellationToken.None));
+                    Assert.Equal(
+                        tenantProjectedCount,
+                        (await quotaRepository.GetAsync(tenantId, tenantId, CancellationToken.None))!.CurrentCount);
+                    Assert.Equal(
+                        directoryProjectedCount + remainingReservations,
+                        await directoryQuotaManager.GetFileCountAsync(tenantId, directoryPath, CancellationToken.None));
+                    Assert.Equal(
+                        directoryProjectedCount,
+                        (await quotaRepository.GetAsync(tenantId, directoryPath, CancellationToken.None))!.CurrentCount);
+                }
+            }
+            finally
+            {
+                if (exactInFlight)
+                    tenantQuotaManager.EndAcceptedProjectionInFlight(tenantId, fileKey);
+            }
+        }
+
         [Fact]
         public async Task CleanupOrphanedMetadataAsync_ThrowsAndKeepsMetadataWhenTenantQuotaDecrementFails()
         {

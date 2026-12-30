@@ -513,6 +513,16 @@ namespace Locus.Storage
                                         var directoryCompensationApplied = false;
                                         try
                                         {
+                                            if (_tenantQuotaManager is TenantQuotaManager builtInTenantQuotaManager
+                                                && builtInTenantQuotaManager.IsAcceptedProjectionInFlight(metadata.TenantId, metadata.FileKey))
+                                            {
+                                                _logger.LogDebug(
+                                                    "Deferring orphan recovery because Accepted projection is still in flight. Tenant={TenantId}, FileKey={FileKey}",
+                                                    metadata.TenantId,
+                                                    metadata.FileKey);
+                                                continue;
+                                            }
+
                                             tenantReservationConsumed = await ApplyAcceptedTenantProjectionAsync(metadata.TenantId, default);
                                             tenantCompensationApplied = true;
                                             directoryReservationConsumed = await ApplyAcceptedDirectoryProjectionAsync(
@@ -843,6 +853,12 @@ namespace Locus.Storage
             if (string.IsNullOrWhiteSpace(tenantId))
                 throw new ArgumentException("TenantId cannot be empty", nameof(tenantId));
 
+            if (_tenantQuotaManager is TenantQuotaManager builtInTenantQuotaManager)
+            {
+                await builtInTenantQuotaManager.ApplyAcceptedProjectionAsync(tenantId, consumeReservation: false, ct: ct).ConfigureAwait(false);
+                return false;
+            }
+
             if (_tenantQuotaManager is ITenantQuotaProjectionManager tenantQuotaProjectionManager)
             {
                 return await tenantQuotaProjectionManager.ApplyAcceptedProjectionAsync(tenantId, ct);
@@ -861,6 +877,12 @@ namespace Locus.Storage
         private async Task<bool> ApplyAcceptedDirectoryProjectionAsync(string tenantId, string directoryPath, CancellationToken ct = default)
         {
             var normalizedDirectoryPath = DirectoryPathNormalizer.Normalize(directoryPath);
+            if (_directoryQuotaManager is DirectoryQuotaManager builtInDirectoryQuotaManager)
+            {
+                await builtInDirectoryQuotaManager.ApplyAcceptedProjectionAsync(tenantId, normalizedDirectoryPath, consumeReservation: false, ct: ct).ConfigureAwait(false);
+                return false;
+            }
+
             if (_directoryQuotaManager is IDirectoryQuotaProjectionManager directoryQuotaProjectionManager)
             {
                 return await directoryQuotaProjectionManager.ApplyAcceptedProjectionAsync(tenantId, normalizedDirectoryPath, ct);

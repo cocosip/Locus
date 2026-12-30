@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.IO;
 using System.IO.Abstractions;
 using System.Linq;
+using System.Text.Json.Nodes;
 using System.Threading;
 using System.Threading.Tasks;
 using Locus.Core.Abstractions;
@@ -385,6 +386,245 @@ namespace Locus.Storage.Tests
             Assert.Equal(bool.TrueString, acceptedApplied);
             Assert.Equal(1, await tenantQuotaManager.GetFileCountAsync(tenantId, CancellationToken.None));
             Assert.Equal(1, await directoryQuotaManager.GetFileCountAsync(tenantId, directoryPath, CancellationToken.None));
+        }
+
+        [Theory]
+        [InlineData("same")]
+        [InlineData("foreign")]
+        [InlineData("ownerless")]
+        [InlineData("absent")]
+        public async Task ReplayTenantAsync_AcceptedProjection_ConsumesReservationOnlyForOwnedPendingMetadata(string ownership)
+        {
+            var tenantQuotaManager = CreateTenantQuotaManager();
+            var directoryQuotaManager = CreateDirectoryQuotaManager();
+            var journal = CreateJournal();
+
+            const string tenantId = "tenant-accepted-ownership";
+            const string fileKey = "file-accepted-ownership";
+            const string directoryPath = "/incoming";
+            var accepted = CreateAcceptedEvent(tenantId, fileKey);
+            await journal.AppendAsync(accepted, CancellationToken.None);
+
+            // Two live reservations belong to other in-flight writes in this process.
+            await tenantQuotaManager.IncrementFileCountAsync(tenantId, CancellationToken.None);
+            await tenantQuotaManager.IncrementFileCountAsync(tenantId, CancellationToken.None);
+            await directoryQuotaManager.IncrementFileCountAsync(tenantId, directoryPath, CancellationToken.None);
+            await directoryQuotaManager.IncrementFileCountAsync(tenantId, directoryPath, CancellationToken.None);
+
+            if (!string.Equals(ownership, "absent", StringComparison.Ordinal))
+            {
+                var pending = new FileMetadata
+                {
+                    TenantId = tenantId,
+                    FileKey = fileKey,
+                    VolumeId = accepted.VolumeId!,
+                    PhysicalPath = accepted.PhysicalPath!,
+                    DirectoryPath = directoryPath,
+                    FileSize = accepted.FileSize ?? 4,
+                    CreatedAt = DateTime.UtcNow.AddMinutes(-1),
+                    Status = FileProcessingStatus.Pending
+                };
+                var owner = ownership switch
+                {
+                    "same" => tenantQuotaManager.ReservationOwner,
+                    "foreign" => Guid.NewGuid().ToString("N"),
+                    _ => null
+                };
+                QueueProjectionMetadataState.MarkAcceptedProjectionPending(pending, owner);
+                await _metadataRepository.AddOrUpdateAsync(pending, CancellationToken.None);
+            }
+
+            var service = CreateProjectionService(journal, tenantQuotaManager, directoryQuotaManager);
+
+            await service.ReplayTenantAsync(tenantId, CancellationToken.None);
+
+            var expectedTotal = string.Equals(ownership, "same", StringComparison.Ordinal) ? 2 : 3;
+            Assert.Equal(expectedTotal, await tenantQuotaManager.GetFileCountAsync(tenantId, CancellationToken.None));
+            Assert.Equal(expectedTotal, await directoryQuotaManager.GetFileCountAsync(tenantId, directoryPath, CancellationToken.None));
+            Assert.Equal(1, (await _quotaRepository.GetAsync(tenantId, tenantId, CancellationToken.None))!.CurrentCount);
+            Assert.Equal(1, (await _quotaRepository.GetAsync(tenantId, directoryPath, CancellationToken.None))!.CurrentCount);
+            var projected = await _metadataRepository.GetAsync(tenantId, fileKey, CancellationToken.None);
+            Assert.NotNull(projected);
+            Assert.True(QueueProjectionMetadataState.IsAcceptedProjectionApplied(projected!));
+        }
+
+        [Fact]
+        public async Task ReplayTenantAsync_AcceptedProjectionWhileWriteInFlight_DefersUntilOwnerEnqueueCompletes()
+        {
+            var tenantQuotaManager = CreateTenantQuotaManager();
+            var directoryQuotaManager = CreateDirectoryQuotaManager();
+            var journal = CreateJournal();
+
+            const string tenantId = "tenant-accepted-inflight";
+            const string fileKey = "file-accepted-inflight";
+            const string directoryPath = "/incoming";
+            var accepted = CreateAcceptedEvent(tenantId, fileKey);
+            await journal.AppendAsync(accepted, CancellationToken.None);
+
+            await tenantQuotaManager.IncrementFileCountAsync(tenantId, CancellationToken.None);
+            await directoryQuotaManager.IncrementFileCountAsync(tenantId, directoryPath, CancellationToken.None);
+            await tenantQuotaManager.IncrementFileCountAsync(tenantId, CancellationToken.None);
+            await directoryQuotaManager.IncrementFileCountAsync(tenantId, directoryPath, CancellationToken.None);
+
+            var service = CreateProjectionService(journal, tenantQuotaManager, directoryQuotaManager);
+            var beforeTenantCount = await tenantQuotaManager.GetFileCountAsync(tenantId, CancellationToken.None);
+            var beforeDirectoryCount = await directoryQuotaManager.GetFileCountAsync(tenantId, directoryPath, CancellationToken.None);
+            var beforePersistedTenant = (await _quotaRepository.GetAsync(tenantId, tenantId, CancellationToken.None))?.CurrentCount ?? 0;
+            var beforePersistedDirectory = (await _quotaRepository.GetAsync(tenantId, directoryPath, CancellationToken.None))?.CurrentCount ?? 0;
+            tenantQuotaManager.BeginAcceptedProjectionInFlight(tenantId, fileKey);
+            try
+            {
+                var deferredState = await service.ReplayTenantAsync(tenantId, CancellationToken.None);
+
+                Assert.Equal(0, deferredState.CursorOffset);
+                Assert.True(deferredState.LagBytes > 0);
+                Assert.Null(await _metadataRepository.GetAsync(tenantId, fileKey, CancellationToken.None));
+                Assert.Equal(beforeTenantCount, await tenantQuotaManager.GetFileCountAsync(tenantId, CancellationToken.None));
+                Assert.Equal(beforeDirectoryCount, await directoryQuotaManager.GetFileCountAsync(tenantId, directoryPath, CancellationToken.None));
+                Assert.Equal(beforePersistedTenant, (await _quotaRepository.GetAsync(tenantId, tenantId, CancellationToken.None))?.CurrentCount ?? 0);
+                Assert.Equal(beforePersistedDirectory, (await _quotaRepository.GetAsync(tenantId, directoryPath, CancellationToken.None))?.CurrentCount ?? 0);
+                Assert.False(_fileSystem.File.Exists(
+                    Path.Combine(_queueDirectory, tenantId, "projection.deadletter.jsonl")));
+
+                // The originating write completes its owner-tagged pending metadata enqueue
+                // before releasing the in-flight guard.
+                var pending = new FileMetadata
+                {
+                    TenantId = tenantId,
+                    FileKey = fileKey,
+                    VolumeId = accepted.VolumeId!,
+                    PhysicalPath = accepted.PhysicalPath!,
+                    DirectoryPath = directoryPath,
+                    FileSize = accepted.FileSize ?? 4,
+                    CreatedAt = DateTime.UtcNow.AddMinutes(-1),
+                    Status = FileProcessingStatus.Pending
+                };
+                QueueProjectionMetadataState.MarkAcceptedProjectionPending(
+                    pending,
+                    tenantQuotaManager.ReservationOwner);
+                await _metadataRepository.AddOrUpdateAsync(pending, CancellationToken.None);
+            }
+            finally
+            {
+                tenantQuotaManager.EndAcceptedProjectionInFlight(tenantId, fileKey);
+            }
+
+            Assert.False(tenantQuotaManager.IsAcceptedProjectionInFlight(tenantId, fileKey));
+
+            await service.ReplayTenantAsync(tenantId, CancellationToken.None);
+            await service.ReplayTenantAsync(tenantId, CancellationToken.None);
+
+            Assert.Equal(2, await tenantQuotaManager.GetFileCountAsync(tenantId, CancellationToken.None));
+            Assert.Equal(2, await directoryQuotaManager.GetFileCountAsync(tenantId, directoryPath, CancellationToken.None));
+            Assert.Equal(1, (await _quotaRepository.GetAsync(tenantId, tenantId, CancellationToken.None))!.CurrentCount);
+            Assert.Equal(1, (await _quotaRepository.GetAsync(tenantId, directoryPath, CancellationToken.None))!.CurrentCount);
+            var projected = await _metadataRepository.GetAsync(tenantId, fileKey, CancellationToken.None);
+            Assert.NotNull(projected);
+            Assert.True(QueueProjectionMetadataState.IsAcceptedProjectionApplied(projected!));
+        }
+
+        [Fact]
+        public async Task RebuildTenantAsync_AcceptedProjectionWhileWriteInFlight_DefersWithoutChangingQuota()
+        {
+            var tenantQuotaManager = CreateTenantQuotaManager();
+            var directoryQuotaManager = CreateDirectoryQuotaManager();
+            var journal = CreateJournal();
+
+            const string tenantId = "tenant-rebuild-inflight";
+            const string fileKey = "file-rebuild-inflight";
+            const string directoryPath = "/incoming";
+            var accepted = CreateAcceptedEvent(tenantId, fileKey);
+            await journal.AppendAsync(accepted, CancellationToken.None);
+
+            await tenantQuotaManager.IncrementFileCountAsync(tenantId, CancellationToken.None);
+            await directoryQuotaManager.IncrementFileCountAsync(tenantId, directoryPath, CancellationToken.None);
+
+            var service = CreateProjectionService(journal, tenantQuotaManager, directoryQuotaManager);
+            var beforeState = await service.GetTenantStateAsync(tenantId, CancellationToken.None);
+            var beforeTenantCount = await tenantQuotaManager.GetFileCountAsync(tenantId, CancellationToken.None);
+            var beforeDirectoryCount = await directoryQuotaManager.GetFileCountAsync(tenantId, directoryPath, CancellationToken.None);
+            var beforePersistedTenant = (await _quotaRepository.GetAsync(tenantId, tenantId, CancellationToken.None))?.CurrentCount ?? 0;
+            var beforePersistedDirectory = (await _quotaRepository.GetAsync(tenantId, directoryPath, CancellationToken.None))?.CurrentCount ?? 0;
+            tenantQuotaManager.BeginAcceptedProjectionInFlight(tenantId, fileKey);
+            try
+            {
+                var deferredError = await Assert.ThrowsAnyAsync<IOException>(
+                    () => service.RebuildTenantAsync(tenantId, CancellationToken.None));
+
+                Assert.Contains("in flight", deferredError.Message, StringComparison.Ordinal);
+                var afterState = await service.GetTenantStateAsync(tenantId, CancellationToken.None);
+                Assert.Equal(beforeState.CursorOffset, afterState.CursorOffset);
+                Assert.Equal(beforeState.LagBytes, afterState.LagBytes);
+                Assert.Null(await _metadataRepository.GetAsync(tenantId, fileKey, CancellationToken.None));
+                Assert.Equal(beforeTenantCount, await tenantQuotaManager.GetFileCountAsync(tenantId, CancellationToken.None));
+                Assert.Equal(beforeDirectoryCount, await directoryQuotaManager.GetFileCountAsync(tenantId, directoryPath, CancellationToken.None));
+                Assert.Equal(beforePersistedTenant, (await _quotaRepository.GetAsync(tenantId, tenantId, CancellationToken.None))?.CurrentCount ?? 0);
+                Assert.Equal(beforePersistedDirectory, (await _quotaRepository.GetAsync(tenantId, directoryPath, CancellationToken.None))?.CurrentCount ?? 0);
+                Assert.False(_fileSystem.File.Exists(
+                    Path.Combine(_queueDirectory, tenantId, "projection.deadletter.jsonl")));
+            }
+            finally
+            {
+                tenantQuotaManager.EndAcceptedProjectionInFlight(tenantId, fileKey);
+            }
+        }
+
+        [Theory]
+        [InlineData("tenant")]
+        [InlineData("directory")]
+        public async Task ReplayTenantAsync_WhenAcceptedQuotaApplyFails_RollsBackOnlyAppliedSteps(string failingStep)
+        {
+            var tenantQuotaManager = CreateTenantQuotaManager();
+            var directoryQuotaManager = CreateDirectoryQuotaManager();
+            var journal = CreateJournal();
+
+            const string tenantId = "tenant-quota-apply-failure";
+            const string fileKey = "file-quota-apply-failure";
+            const string directoryPath = "/incoming";
+            var accepted = CreateAcceptedEvent(tenantId, fileKey);
+            await journal.AppendAsync(accepted, CancellationToken.None);
+
+            var pending = new FileMetadata
+            {
+                TenantId = tenantId,
+                FileKey = fileKey,
+                VolumeId = accepted.VolumeId!,
+                PhysicalPath = accepted.PhysicalPath!,
+                DirectoryPath = directoryPath,
+                FileSize = accepted.FileSize ?? 4,
+                CreatedAt = DateTime.UtcNow.AddMinutes(-1),
+                Status = FileProcessingStatus.Pending
+            };
+            QueueProjectionMetadataState.MarkAcceptedProjectionPending(pending);
+            await _metadataRepository.AddOrUpdateAsync(pending, CancellationToken.None);
+
+            await _quotaRepository.SetCurrentCountAsync(tenantId, tenantId, 0, CancellationToken.None);
+            await _quotaRepository.SetCurrentCountAsync(tenantId, directoryPath, 2, CancellationToken.None);
+            var quotaDatabasePath = Path.Combine(_quotaDirectory, tenantId, "quotas.db");
+            Assert.True(_fileSystem.File.Exists(quotaDatabasePath));
+            var failingPath = string.Equals(failingStep, "tenant", StringComparison.Ordinal) ? tenantId : directoryPath;
+            await SetPathScopedQuotaWriteFailureTriggerAsync(quotaDatabasePath, failingPath, enabled: true, CancellationToken.None);
+
+            try
+            {
+                var service = CreateProjectionService(journal, tenantQuotaManager, directoryQuotaManager);
+
+                var quotaError = await Assert.ThrowsAsync<SqliteException>(
+                    () => service.ReplayTenantAsync(tenantId, CancellationToken.None));
+
+                Assert.Equal(19, quotaError.SqliteErrorCode);
+                Assert.Equal(0, await tenantQuotaManager.GetFileCountAsync(tenantId, CancellationToken.None));
+                Assert.Equal(2, await directoryQuotaManager.GetFileCountAsync(tenantId, directoryPath, CancellationToken.None));
+                Assert.Equal(0, (await _quotaRepository.GetAsync(tenantId, tenantId, CancellationToken.None))!.CurrentCount);
+                Assert.Equal(2, (await _quotaRepository.GetAsync(tenantId, directoryPath, CancellationToken.None))!.CurrentCount);
+                var metadata = await _metadataRepository.GetAsync(tenantId, fileKey, CancellationToken.None);
+                Assert.NotNull(metadata);
+                Assert.True(QueueProjectionMetadataState.IsAcceptedProjectionPending(metadata!));
+            }
+            finally
+            {
+                await SetPathScopedQuotaWriteFailureTriggerAsync(quotaDatabasePath, failingPath, enabled: false, CancellationToken.None);
+            }
         }
 
         [Theory]
@@ -3042,6 +3282,35 @@ namespace Locus.Storage.Tests
             }
         }
 
+        private static async Task SetPathScopedQuotaWriteFailureTriggerAsync(
+            string databasePath,
+            string directoryPath,
+            bool enabled,
+            CancellationToken ct)
+        {
+            var escapedPath = directoryPath.Replace("'", "''");
+            var statements = enabled
+                ? new[]
+                {
+                    $"CREATE TRIGGER fail_path_quota_insert BEFORE INSERT ON quotas WHEN NEW.directory_path = '{escapedPath}' BEGIN SELECT RAISE(ABORT, 'simulated quota write failure'); END;",
+                    $"CREATE TRIGGER fail_path_quota_update BEFORE UPDATE ON quotas WHEN NEW.directory_path = '{escapedPath}' BEGIN SELECT RAISE(ABORT, 'simulated quota write failure'); END;"
+                }
+                : new[]
+                {
+                    "DROP TRIGGER IF EXISTS fail_path_quota_insert;",
+                    "DROP TRIGGER IF EXISTS fail_path_quota_update;"
+                };
+
+            using var connection = new SqliteConnection($"Data Source={databasePath};Mode=ReadWrite;Pooling=False");
+            await connection.OpenAsync(ct);
+            foreach (var statement in statements)
+            {
+                using var command = connection.CreateCommand();
+                command.CommandText = statement;
+                await command.ExecuteNonQueryAsync(ct);
+            }
+        }
+
         private QueueEventProjectionService CreateProjectionServiceWithStore(
             FileQueueEventJournal journal,
             TenantQuotaManager tenantQuotaManager,
@@ -3499,6 +3768,433 @@ namespace Locus.Storage.Tests
             Assert.Equal(0, await tenantQuotaManager.GetFileCountAsync(tenantId, CancellationToken.None));
             Assert.Equal(0, await directoryQuotaManager.GetFileCountAsync(tenantId, directoryPath, CancellationToken.None));
             Assert.Null(await _metadataRepository.GetAsync(tenantId, fileKey, CancellationToken.None));
+        }
+
+        [Fact]
+        public async Task ProjectionRecovery_OlderCursorWithEqualOffset_IsRejectedUntilExplicitRebuildAdvancesGeneration()
+        {
+            var tenantQuotaManager = CreateTenantQuotaManager();
+            var directoryQuotaManager = CreateDirectoryQuotaManager();
+            var journal = CreateJournal();
+            const string tenantId = "tenant-projection-generation-restore";
+            const string fileKey = "file-projection-generation-restore";
+            const string directoryPath = "/incoming";
+            await journal.AppendAsync(CreateAcceptedEvent(tenantId, fileKey), CancellationToken.None);
+
+            var service = CreateProjectionService(journal, tenantQuotaManager, directoryQuotaManager);
+            var cursorPath = Path.Combine(_queueDirectory, tenantId, "projector.cursor.json");
+
+            await service.RebuildTenantAsync(tenantId, CancellationToken.None);
+            var olderCursorText = _fileSystem.File.ReadAllText(cursorPath);
+            var olderCursor = JsonNode.Parse(olderCursorText)!.AsObject();
+            var firstGenerationNode = olderCursor["generation"];
+            Assert.NotNull(firstGenerationNode);
+            var firstGeneration = firstGenerationNode!.GetValue<long>();
+            Assert.True(firstGeneration > 0);
+
+            await service.RebuildTenantAsync(tenantId, CancellationToken.None);
+            var latestCursor = JsonNode.Parse(_fileSystem.File.ReadAllText(cursorPath))!.AsObject();
+            var secondGenerationNode = latestCursor["generation"];
+            Assert.NotNull(secondGenerationNode);
+            var secondGeneration = secondGenerationNode!.GetValue<long>();
+            Assert.True(secondGeneration > firstGeneration);
+            Assert.Equal(
+                olderCursor["offset"]!.GetValue<long>(),
+                latestCursor["offset"]!.GetValue<long>());
+
+            Assert.Equal(1, await tenantQuotaManager.GetFileCountAsync(tenantId, CancellationToken.None));
+            Assert.Equal(1, await directoryQuotaManager.GetFileCountAsync(tenantId, directoryPath, CancellationToken.None));
+            _fileSystem.File.WriteAllText(cursorPath, olderCursorText);
+
+            var restoredService = CreateProjectionService(journal, tenantQuotaManager, directoryQuotaManager);
+            await Assert.ThrowsAsync<InvalidDataException>(
+                () => restoredService.ReplayTenantAsync(tenantId, CancellationToken.None));
+
+            Assert.Equal(1, await tenantQuotaManager.GetFileCountAsync(tenantId, CancellationToken.None));
+            Assert.Equal(1, await directoryQuotaManager.GetFileCountAsync(tenantId, directoryPath, CancellationToken.None));
+            Assert.Equal(olderCursorText, _fileSystem.File.ReadAllText(cursorPath));
+
+            await restoredService.RebuildTenantAsync(tenantId, CancellationToken.None);
+
+            var fixedCursor = JsonNode.Parse(_fileSystem.File.ReadAllText(cursorPath))!.AsObject();
+            var fixedGenerationNode = fixedCursor["generation"];
+            Assert.NotNull(fixedGenerationNode);
+            Assert.True(fixedGenerationNode!.GetValue<long>() > secondGeneration);
+            Assert.Equal(1, await tenantQuotaManager.GetFileCountAsync(tenantId, CancellationToken.None));
+            Assert.Equal(1, await directoryQuotaManager.GetFileCountAsync(tenantId, directoryPath, CancellationToken.None));
+        }
+
+        [Fact]
+        public async Task GetTenantStateAsync_WhenDurableCursorOffsetBeyondJournalTail_RejectsWithoutCaching()
+        {
+            var tenantQuotaManager = CreateTenantQuotaManager();
+            var directoryQuotaManager = CreateDirectoryQuotaManager();
+            var journal = CreateJournal();
+            const string tenantId = "tenant-projection-cursor-range";
+            const string fileKey = "file-projection-cursor-range";
+            await journal.AppendAsync(CreateAcceptedEvent(tenantId, fileKey), CancellationToken.None);
+
+            var service = CreateProjectionService(journal, tenantQuotaManager, directoryQuotaManager);
+            await service.RebuildTenantAsync(tenantId, CancellationToken.None);
+
+            var durable = _metadataRepository.ReadProjectionGeneration(tenantId);
+            Assert.NotNull(durable);
+            var cursorPath = Path.Combine(_queueDirectory, tenantId, "projector.cursor.json");
+            var cursor = JsonNode.Parse(_fileSystem.File.ReadAllText(cursorPath))!.AsObject();
+            Assert.Equal(durable!.Value.Generation, cursor["generation"]!.GetValue<long>());
+
+            var tailOffset = await journal.GetTailOffsetAsync(tenantId, CancellationToken.None);
+            cursor["offset"] = tailOffset + 1;
+            var rejectedCursorText = cursor.ToJsonString();
+            _fileSystem.File.WriteAllText(cursorPath, rejectedCursorText);
+
+            var freshService = CreateProjectionService(journal, tenantQuotaManager, directoryQuotaManager);
+            var first = await Assert.ThrowsAsync<InvalidDataException>(
+                () => freshService.GetTenantStateAsync(tenantId, CancellationToken.None));
+            Assert.Contains("generation", first.Message, StringComparison.OrdinalIgnoreCase);
+            var second = await Assert.ThrowsAsync<InvalidDataException>(
+                () => freshService.GetTenantStateAsync(tenantId, CancellationToken.None));
+            Assert.Contains("generation", second.Message, StringComparison.OrdinalIgnoreCase);
+            Assert.Equal(rejectedCursorText, _fileSystem.File.ReadAllText(cursorPath));
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task ProjectionRecovery_SameGenerationCursorBelowDurableFloor_IsRejectedWithoutQuotaDelta(bool useDurableFloorMinusOne)
+        {
+            var tenantQuotaManager = CreateTenantQuotaManager();
+            var directoryQuotaManager = CreateDirectoryQuotaManager();
+            var journal = CreateJournal();
+            const string tenantId = "tenant-projection-same-generation-floor";
+            const string fileKey = "file-projection-same-generation-floor";
+            const string directoryPath = "/incoming";
+            await journal.AppendAsync(CreateAcceptedEvent(tenantId, fileKey), CancellationToken.None);
+
+            var service = CreateProjectionService(journal, tenantQuotaManager, directoryQuotaManager);
+            await service.RebuildTenantAsync(tenantId, CancellationToken.None);
+
+            var durable = _metadataRepository.ReadProjectionGeneration(tenantId);
+            Assert.NotNull(durable);
+            Assert.True(durable!.Value.CursorOffset > 0);
+
+            var cursorPath = Path.Combine(_queueDirectory, tenantId, "projector.cursor.json");
+            var cursor = JsonNode.Parse(_fileSystem.File.ReadAllText(cursorPath))!.AsObject();
+            Assert.Equal(durable.Value.Generation, cursor["generation"]!.GetValue<long>());
+            cursor["offset"] = useDurableFloorMinusOne ? durable.Value.CursorOffset - 1 : 0;
+            var rejectedCursorText = cursor.ToJsonString();
+            _fileSystem.File.WriteAllText(cursorPath, rejectedCursorText);
+
+            var freshService = CreateProjectionService(journal, tenantQuotaManager, directoryQuotaManager);
+            var error = await Assert.ThrowsAsync<InvalidDataException>(
+                () => freshService.ReplayTenantAsync(tenantId, CancellationToken.None));
+
+            Assert.Contains("generation", error.Message, StringComparison.OrdinalIgnoreCase);
+            Assert.Equal(rejectedCursorText, _fileSystem.File.ReadAllText(cursorPath));
+            Assert.Equal(1, await tenantQuotaManager.GetFileCountAsync(tenantId, CancellationToken.None));
+            Assert.Equal(1, await directoryQuotaManager.GetFileCountAsync(tenantId, directoryPath, CancellationToken.None));
+            Assert.Equal(1, (await _quotaRepository.GetAsync(tenantId, tenantId, CancellationToken.None))!.CurrentCount);
+            Assert.Equal(1, (await _quotaRepository.GetAsync(tenantId, directoryPath, CancellationToken.None))!.CurrentCount);
+        }
+
+        [Fact]
+        public async Task ProjectionRecovery_BlockedCursorPostCommit_QuotaAdmissionFailsUntilUnblocked()
+        {
+            var tenantQuotaManager = CreateTenantQuotaManager();
+            var directoryQuotaManager = CreateDirectoryQuotaManager();
+            var journal = CreateJournal();
+            const string tenantId = "tenant-projection-admission";
+            const string fileKey = "file-projection-admission";
+            const string directoryPath = "/incoming";
+            const string unrelatedTenantId = "tenant-projection-admission-other";
+            await journal.AppendAsync(CreateAcceptedEvent(tenantId, fileKey), CancellationToken.None);
+
+            var cursorPath = Path.Combine(_queueDirectory, tenantId, "projector.cursor.json");
+            var cursorTempPath = cursorPath + ".tmp";
+            _fileSystem.Directory.CreateDirectory(cursorTempPath);
+
+            var service = CreateProjectionService(journal, tenantQuotaManager, directoryQuotaManager);
+            var rebuildError = await Assert.ThrowsAnyAsync<Exception>(
+                () => service.RebuildTenantAsync(tenantId, CancellationToken.None));
+            Assert.True(
+                rebuildError is UnauthorizedAccessException or IOException,
+                $"Expected UnauthorizedAccessException or IOException, but got: {rebuildError}");
+            Assert.NotNull(_metadataRepository.ReadProjectionCompletion(tenantId));
+            Assert.False(_fileSystem.File.Exists(cursorPath));
+
+            static async Task AssertBlockedAsync(Func<Task> operation)
+            {
+                var error = await Assert.ThrowsAnyAsync<Exception>(operation);
+                Assert.True(
+                    error is UnauthorizedAccessException or IOException,
+                    $"Expected UnauthorizedAccessException or IOException, but got: {error}");
+            }
+
+            await AssertBlockedAsync(() => tenantQuotaManager.CanAddFileAsync(tenantId, CancellationToken.None));
+            await AssertBlockedAsync(() => tenantQuotaManager.IncrementFileCountAsync(tenantId, CancellationToken.None));
+            await AssertBlockedAsync(() => directoryQuotaManager.CanAddFileAsync(tenantId, directoryPath, CancellationToken.None));
+            await AssertBlockedAsync(() => directoryQuotaManager.IncrementFileCountAsync(tenantId, directoryPath, CancellationToken.None));
+
+            await tenantQuotaManager.IncrementFileCountAsync(unrelatedTenantId, CancellationToken.None);
+            await directoryQuotaManager.IncrementFileCountAsync(unrelatedTenantId, directoryPath, CancellationToken.None);
+            Assert.Equal(1, await tenantQuotaManager.GetFileCountAsync(unrelatedTenantId, CancellationToken.None));
+            Assert.Equal(1, await directoryQuotaManager.GetFileCountAsync(unrelatedTenantId, directoryPath, CancellationToken.None));
+            Assert.NotNull(_metadataRepository.ReadProjectionCompletion(tenantId));
+
+            _fileSystem.Directory.Delete(cursorTempPath);
+
+            Assert.True(await directoryQuotaManager.CanAddFileAsync(tenantId, directoryPath, CancellationToken.None));
+            Assert.True(await tenantQuotaManager.CanAddFileAsync(tenantId, CancellationToken.None));
+
+            Assert.Null(_metadataRepository.ReadProjectionCompletion(tenantId));
+            Assert.Empty(_metadataRepository.EnumeratePendingProjectionTenants(CancellationToken.None));
+            Assert.True(_fileSystem.File.Exists(cursorPath));
+            Assert.Equal(1, await tenantQuotaManager.GetFileCountAsync(tenantId, CancellationToken.None));
+            Assert.Equal(1, await directoryQuotaManager.GetFileCountAsync(tenantId, directoryPath, CancellationToken.None));
+            Assert.Equal(1, (await _quotaRepository.GetAsync(tenantId, tenantId, CancellationToken.None))!.CurrentCount);
+            Assert.Equal(1, (await _quotaRepository.GetAsync(tenantId, directoryPath, CancellationToken.None))!.CurrentCount);
+        }
+
+        [Fact]
+        public async Task ProjectionRecovery_CorruptPendingCursorGeneration_ThrowsInvalidDataAndLeavesPendingAndNoCursor()
+        {
+            var tenantQuotaManager = CreateTenantQuotaManager();
+            var directoryQuotaManager = CreateDirectoryQuotaManager();
+            var journal = CreateJournal();
+            const string tenantId = "tenant-projection-pending-generation";
+            const string fileKey = "file-projection-pending-generation";
+            await journal.AppendAsync(CreateAcceptedEvent(tenantId, fileKey), CancellationToken.None);
+
+            var cursorPath = Path.Combine(_queueDirectory, tenantId, "projector.cursor.json");
+            var cursorTempPath = cursorPath + ".tmp";
+            _fileSystem.Directory.CreateDirectory(cursorTempPath);
+
+            var service = CreateProjectionService(journal, tenantQuotaManager, directoryQuotaManager);
+            var rebuildError = await Assert.ThrowsAnyAsync<Exception>(
+                () => service.RebuildTenantAsync(tenantId, CancellationToken.None));
+            Assert.True(
+                rebuildError is UnauthorizedAccessException or IOException,
+                $"Expected UnauthorizedAccessException or IOException, but got: {rebuildError}");
+
+            var pending = _metadataRepository.ReadProjectionCompletion(tenantId);
+            Assert.NotNull(pending);
+            var completionId = pending!.Value.Id;
+            var payloadNode = JsonNode.Parse(pending.Value.Payload)!.AsObject();
+            var projectionCursorNode = payloadNode["projectionCursor"] as JsonObject;
+            Assert.NotNull(projectionCursorNode);
+            var generationNode = projectionCursorNode!["generation"];
+            Assert.NotNull(generationNode);
+            projectionCursorNode["generation"] = generationNode!.GetValue<long>() + 1;
+            var corruptedPayload = payloadNode.ToJsonString();
+
+            var databasePath = Path.Combine(_metadataDirectory, tenantId, "metadata.db");
+            using (var connection = new SqliteConnection($"Data Source={databasePath};Mode=ReadWrite;Pooling=False"))
+            {
+                await connection.OpenAsync(CancellationToken.None);
+                using var command = connection.CreateCommand();
+                command.CommandText = "UPDATE main.projection_pending SET payload = @payload WHERE id = @id;";
+                command.Parameters.AddWithValue("@payload", corruptedPayload);
+                command.Parameters.AddWithValue("@id", completionId);
+                Assert.Equal(1, await command.ExecuteNonQueryAsync(CancellationToken.None));
+            }
+
+            var freshService = CreateProjectionService(journal, tenantQuotaManager, directoryQuotaManager);
+            await Assert.ThrowsAsync<InvalidDataException>(
+                () => freshService.GetTenantStateAsync(tenantId, CancellationToken.None));
+
+            var intactPending = _metadataRepository.ReadProjectionCompletion(tenantId);
+            Assert.NotNull(intactPending);
+            Assert.Equal(completionId, intactPending!.Value.Id);
+            Assert.Equal(corruptedPayload, intactPending.Value.Payload);
+            Assert.False(_fileSystem.File.Exists(cursorPath));
+        }
+
+        [Fact]
+        public async Task ProjectionRecovery_LegacyPendingCursorWithoutGeneration_RecoversAndReplaysIdempotently()
+        {
+            var tenantQuotaManager = CreateTenantQuotaManager();
+            var directoryQuotaManager = CreateDirectoryQuotaManager();
+            var journal = CreateJournal();
+            const string tenantId = "tenant-projection-legacy-pending";
+            const string fileKey = "file-projection-legacy-pending";
+            const string directoryPath = "/incoming";
+            await journal.AppendAsync(CreateAcceptedEvent(tenantId, fileKey), CancellationToken.None);
+
+            var cursorPath = Path.Combine(_queueDirectory, tenantId, "projector.cursor.json");
+            var cursorTempPath = cursorPath + ".tmp";
+            _fileSystem.Directory.CreateDirectory(cursorTempPath);
+
+            var service = CreateProjectionService(journal, tenantQuotaManager, directoryQuotaManager);
+            var rebuildError = await Assert.ThrowsAnyAsync<Exception>(
+                () => service.RebuildTenantAsync(tenantId, CancellationToken.None));
+            Assert.True(
+                rebuildError is UnauthorizedAccessException or IOException,
+                $"Expected UnauthorizedAccessException or IOException, but got: {rebuildError}");
+
+            var pending = _metadataRepository.ReadProjectionCompletion(tenantId);
+            Assert.NotNull(pending);
+            var completionId = pending!.Value.Id;
+            var payloadNode = JsonNode.Parse(pending.Value.Payload)!.AsObject();
+            var projectionCursorNode = payloadNode["projectionCursor"] as JsonObject;
+            Assert.NotNull(projectionCursorNode);
+            Assert.True(projectionCursorNode!.Remove("generation"));
+            var legacyPayload = payloadNode.ToJsonString();
+
+            var databasePath = Path.Combine(_metadataDirectory, tenantId, "metadata.db");
+            using (var connection = new SqliteConnection($"Data Source={databasePath};Mode=ReadWrite;Pooling=False"))
+            {
+                await connection.OpenAsync(CancellationToken.None);
+                using (var dropCommand = connection.CreateCommand())
+                {
+                    dropCommand.CommandText = "DROP TABLE IF EXISTS main.projection_generation;";
+                    await dropCommand.ExecuteNonQueryAsync(CancellationToken.None);
+                }
+                using var command = connection.CreateCommand();
+                command.CommandText = "UPDATE main.projection_pending SET payload = @payload WHERE id = @id;";
+                command.Parameters.AddWithValue("@payload", legacyPayload);
+                command.Parameters.AddWithValue("@id", completionId);
+                Assert.Equal(1, await command.ExecuteNonQueryAsync(CancellationToken.None));
+            }
+
+            _fileSystem.Directory.Delete(cursorTempPath);
+
+            var expectedOffset = await journal.GetTailOffsetAsync(tenantId, CancellationToken.None);
+            var freshService = CreateProjectionService(journal, tenantQuotaManager, directoryQuotaManager);
+            var state = await freshService.ReplayTenantAsync(tenantId, CancellationToken.None);
+
+            Assert.Equal(expectedOffset, state.CursorOffset);
+            Assert.Equal(1, await tenantQuotaManager.GetFileCountAsync(tenantId, CancellationToken.None));
+            Assert.Equal(1, await directoryQuotaManager.GetFileCountAsync(tenantId, directoryPath, CancellationToken.None));
+            Assert.NotNull(await _metadataRepository.GetAsync(tenantId, fileKey, CancellationToken.None));
+            Assert.Null(_metadataRepository.ReadProjectionCompletion(tenantId));
+            Assert.Empty(_metadataRepository.EnumeratePendingProjectionTenants(CancellationToken.None));
+            var cursorText = _fileSystem.File.ReadAllText(cursorPath);
+            var cursor = JsonNode.Parse(cursorText)!.AsObject();
+            Assert.Equal(expectedOffset, cursor["offset"]!.GetValue<long>());
+
+            await freshService.ReplayTenantAsync(tenantId, CancellationToken.None);
+
+            Assert.Equal(cursorText, _fileSystem.File.ReadAllText(cursorPath));
+            Assert.Equal(1, await tenantQuotaManager.GetFileCountAsync(tenantId, CancellationToken.None));
+            Assert.Equal(1, await directoryQuotaManager.GetFileCountAsync(tenantId, directoryPath, CancellationToken.None));
+            Assert.Null(_metadataRepository.ReadProjectionCompletion(tenantId));
+        }
+
+        [Fact]
+        public async Task ProjectionRecovery_EmptyGenerationTableOnReopen_ThrowsInvalidData()
+        {
+            var tenantQuotaManager = CreateTenantQuotaManager();
+            var directoryQuotaManager = CreateDirectoryQuotaManager();
+            var journal = CreateJournal();
+            const string tenantId = "tenant-projection-empty-generation";
+            const string fileKey = "file-projection-empty-generation";
+            const string directoryPath = "/incoming";
+            await journal.AppendAsync(CreateAcceptedEvent(tenantId, fileKey), CancellationToken.None);
+
+            var service = CreateProjectionService(journal, tenantQuotaManager, directoryQuotaManager);
+            await service.RebuildTenantAsync(tenantId, CancellationToken.None);
+
+            var databasePath = Path.Combine(_metadataDirectory, tenantId, "metadata.db");
+            using (var connection = new SqliteConnection($"Data Source={databasePath};Mode=ReadWrite;Pooling=False"))
+            {
+                await connection.OpenAsync(CancellationToken.None);
+                using var command = connection.CreateCommand();
+                command.CommandText = "DELETE FROM main.projection_generation;";
+                Assert.Equal(1, await command.ExecuteNonQueryAsync(CancellationToken.None));
+            }
+
+            using var reopenedMetadataRepository = new MetadataRepository(
+                _fileSystem,
+                new Mock<ILogger<MetadataRepository>>().Object,
+                _metadataDirectory,
+                enableBackgroundPersistence: false);
+            using var reopenedQuotaRepository = new DirectoryQuotaRepository(
+                _fileSystem,
+                new Mock<ILogger<DirectoryQuotaRepository>>().Object,
+                _quotaDirectory,
+                enableBackgroundFlush: false);
+            var reopenedTenantQuotaManager = new TenantQuotaManager(
+                reopenedQuotaRepository,
+                new Mock<ILogger<TenantQuotaManager>>().Object);
+            var reopenedDirectoryQuotaManager = new DirectoryQuotaManager(
+                reopenedQuotaRepository,
+                new Mock<ILogger<DirectoryQuotaManager>>().Object);
+            using var reopenedService = new QueueEventProjectionService(
+                journal,
+                reopenedMetadataRepository,
+                reopenedTenantQuotaManager,
+                reopenedDirectoryQuotaManager,
+                _fileSystem,
+                new QueueEventJournalOptions
+                {
+                    QueueDirectory = _queueDirectory,
+                    Enabled = true,
+                    EnableProjection = true,
+                    MaxRecordsPerTenantPerCycle = 16,
+                    MaxTenantsPerCycle = 4,
+                    BusyCycleDelay = TimeSpan.FromMilliseconds(10),
+                    IdleCycleDelay = TimeSpan.FromMilliseconds(10),
+                    MaxProjectionTimePerCycle = TimeSpan.FromSeconds(1)
+                },
+                new Mock<ILogger<QueueEventProjectionService>>().Object,
+                quotaMaintenanceStore: new DirectoryQuotaRepositoryProjectionMaintenanceStore(
+                    reopenedQuotaRepository));
+
+            var replayError = await Assert.ThrowsAsync<InvalidDataException>(
+                () => reopenedService.ReplayTenantAsync(tenantId, CancellationToken.None));
+            Assert.Contains("restore or repair", replayError.Message, StringComparison.OrdinalIgnoreCase);
+            var rebuildError = await Assert.ThrowsAsync<InvalidDataException>(
+                () => reopenedService.RebuildTenantAsync(tenantId, CancellationToken.None));
+            Assert.Contains("restore or repair", rebuildError.Message, StringComparison.OrdinalIgnoreCase);
+            Assert.Equal(1, await reopenedTenantQuotaManager.GetFileCountAsync(tenantId, CancellationToken.None));
+            Assert.Equal(
+                1,
+                await reopenedDirectoryQuotaManager.GetFileCountAsync(tenantId, directoryPath, CancellationToken.None));
+        }
+
+        [Fact]
+        public async Task ProjectionGeneration_SurvivesOrdinaryReplayAndDiskReload_WithoutDuplicateProjection()
+        {
+            var tenantQuotaManager = CreateTenantQuotaManager();
+            var directoryQuotaManager = CreateDirectoryQuotaManager();
+            var journal = CreateJournal();
+            const string tenantId = "tenant-projection-generation-replay";
+            const string firstFileKey = "file-projection-generation-replay-1";
+            const string secondFileKey = "file-projection-generation-replay-2";
+            const string directoryPath = "/incoming";
+            await journal.AppendAsync(CreateAcceptedEvent(tenantId, firstFileKey), CancellationToken.None);
+
+            var service = CreateProjectionService(journal, tenantQuotaManager, directoryQuotaManager);
+            await service.RebuildTenantAsync(tenantId, CancellationToken.None);
+
+            var cursorPath = Path.Combine(_queueDirectory, tenantId, "projector.cursor.json");
+            var rebuiltCursor = JsonNode.Parse(_fileSystem.File.ReadAllText(cursorPath))!.AsObject();
+            var generationNode = rebuiltCursor["generation"];
+            Assert.NotNull(generationNode);
+            var generation = generationNode!.GetValue<long>();
+            Assert.True(generation > 0);
+
+            await journal.AppendAsync(CreateAcceptedEvent(tenantId, secondFileKey), CancellationToken.None);
+            var expectedOffset = await journal.GetTailOffsetAsync(tenantId, CancellationToken.None);
+
+            var replayer = CreateProjectionService(journal, tenantQuotaManager, directoryQuotaManager);
+            await replayer.ReplayTenantAsync(tenantId, CancellationToken.None);
+
+            var replayedCursor = JsonNode.Parse(_fileSystem.File.ReadAllText(cursorPath))!.AsObject();
+            Assert.Equal(generation, replayedCursor["generation"]!.GetValue<long>());
+            Assert.Equal(expectedOffset, replayedCursor["offset"]!.GetValue<long>());
+
+            var reloadedService = CreateProjectionService(journal, tenantQuotaManager, directoryQuotaManager);
+            var reloadedState = await reloadedService.ReplayTenantAsync(tenantId, CancellationToken.None);
+
+            Assert.Equal(expectedOffset, reloadedState.CursorOffset);
+            var reloadedCursor = JsonNode.Parse(_fileSystem.File.ReadAllText(cursorPath))!.AsObject();
+            Assert.Equal(generation, reloadedCursor["generation"]!.GetValue<long>());
+            Assert.Equal(expectedOffset, reloadedCursor["offset"]!.GetValue<long>());
+            Assert.Equal(2, await tenantQuotaManager.GetFileCountAsync(tenantId, CancellationToken.None));
+            Assert.Equal(2, await directoryQuotaManager.GetFileCountAsync(tenantId, directoryPath, CancellationToken.None));
+            Assert.NotNull(await _metadataRepository.GetAsync(tenantId, firstFileKey, CancellationToken.None));
+            Assert.NotNull(await _metadataRepository.GetAsync(tenantId, secondFileKey, CancellationToken.None));
         }
 
         private sealed class TrackingQueueEventJournal : IQueueEventJournal

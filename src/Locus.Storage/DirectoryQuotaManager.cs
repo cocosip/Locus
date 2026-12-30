@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Concurrent;
+using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
 using Locus.Core.Abstractions;
@@ -14,29 +15,45 @@ namespace Locus.Storage
     /// </summary>
     public class DirectoryQuotaManager : IDirectoryQuotaManager, IDirectoryQuotaCompensationManager, IDirectoryQuotaProjectionManager, IDirectoryQuotaReconciliationManager
     {
+        internal const int MaxStatesPerTenant = 4096;
         private readonly IQuotaProjectionStore _quotaStore;
         private readonly ILogger<DirectoryQuotaManager> _logger;
-        private readonly ConcurrentDictionary<string, ConcurrentDictionary<string, DirectoryQuotaState>> _states;
+        private readonly ConcurrentDictionary<string, TenantQuotaStates> _states;
+        private Func<string, CancellationToken, Task>? _quotaAdmissionGuard;
 
         internal DirectoryQuotaRepository? BuiltInRepository { get; }
 
+        internal void SetQuotaAdmissionGuard(Func<string, CancellationToken, Task>? guard)
+        {
+            Volatile.Write(ref _quotaAdmissionGuard, guard);
+        }
+
         internal async Task ConsumeRebuiltReservationsAsync(string tenantId, string directoryPath, int count)
         {
-            if (count <= 0
-                || !_states.TryGetValue(tenantId, out var tenantStates)
-                || !tenantStates.TryGetValue(DirectoryPathNormalizer.Normalize(directoryPath), out var state))
-            {
+            if (count <= 0)
                 return;
+
+            var state = TryPinExistingState(tenantId, DirectoryPathNormalizer.Normalize(directoryPath));
+            if (state == null)
+                return;
+
+            try
+            {
+                await state.Gate.WaitAsync().ConfigureAwait(false);
+            }
+            catch
+            {
+                UnpinState(state);
+                throw;
             }
 
-            await state.Gate.WaitAsync().ConfigureAwait(false);
             try
             {
                 state.ReservationCount = Math.Max(0, state.ReservationCount - count);
             }
             finally
             {
-                state.Gate.Release();
+                ExitState(state);
             }
         }
 
@@ -49,7 +66,7 @@ namespace Locus.Storage
         {
             _quotaStore = quotaStore ?? throw new ArgumentNullException(nameof(quotaStore));
             _logger = logger ?? throw new ArgumentNullException(nameof(logger));
-            _states = new ConcurrentDictionary<string, ConcurrentDictionary<string, DirectoryQuotaState>>(StringComparer.Ordinal);
+            _states = new ConcurrentDictionary<string, TenantQuotaStates>(StringComparer.Ordinal);
             BuiltInRepository = (quotaStore as DirectoryQuotaRepositoryProjectionStore)?.Repository;
         }
 
@@ -69,6 +86,10 @@ namespace Locus.Storage
         public async Task<bool> CanAddFileAsync(string tenantId, string directoryPath, CancellationToken ct = default)
         {
             ValidateInputs(tenantId, directoryPath, out var normalizedDirectoryPath);
+            ct.ThrowIfCancellationRequested();
+            var admissionGuard = Volatile.Read(ref _quotaAdmissionGuard);
+            if (admissionGuard != null)
+                await admissionGuard(tenantId, ct).ConfigureAwait(false);
 
             var state = await EnterStateAsync(tenantId, normalizedDirectoryPath, ct).ConfigureAwait(false);
             try
@@ -81,7 +102,7 @@ namespace Locus.Storage
             }
             finally
             {
-                state.Gate.Release();
+                ExitState(state);
             }
         }
 
@@ -89,8 +110,12 @@ namespace Locus.Storage
         public async Task IncrementFileCountAsync(string tenantId, string directoryPath, CancellationToken ct = default)
         {
             ValidateInputs(tenantId, directoryPath, out var normalizedDirectoryPath);
+            ct.ThrowIfCancellationRequested();
+            var admissionGuard = Volatile.Read(ref _quotaAdmissionGuard);
+            if (admissionGuard != null)
+                await admissionGuard(tenantId, ct).ConfigureAwait(false);
 
-            var state = await EnterStateAsync(tenantId, normalizedDirectoryPath, ct).ConfigureAwait(false);
+            var state = await EnterReservationStateAsync(tenantId, normalizedDirectoryPath, ct).ConfigureAwait(false);
             try
             {
                 var quota = await _quotaStore.GetOrCreateQuotaAsync(tenantId, normalizedDirectoryPath, ct).ConfigureAwait(false);
@@ -114,7 +139,7 @@ namespace Locus.Storage
             }
             finally
             {
-                state.Gate.Release();
+                ExitState(state);
             }
         }
 
@@ -147,8 +172,9 @@ namespace Locus.Storage
                     return;
                 }
 
+                var snapshot = new QuotaMutationSnapshot(state);
                 state.ProjectedCount--;
-                await PersistProjectedCountAsync(tenantId, normalizedDirectoryPath, state.ProjectedCount, ct).ConfigureAwait(false);
+                await PersistProjectedCountAsync(state, tenantId, normalizedDirectoryPath, snapshot, ct).ConfigureAwait(false);
                 _logger.LogDebug(
                     "Decremented projected directory quota for {DirectoryPath}, Tenant={TenantId}: projected={ProjectedCount}, reservations={ReservationCount}",
                     normalizedDirectoryPath,
@@ -158,7 +184,7 @@ namespace Locus.Storage
             }
             finally
             {
-                state.Gate.Release();
+                ExitState(state);
             }
         }
 
@@ -174,7 +200,7 @@ namespace Locus.Storage
             }
             finally
             {
-                state.Gate.Release();
+                ExitState(state);
             }
         }
 
@@ -217,22 +243,30 @@ namespace Locus.Storage
         }
 
         /// <inheritdoc/>
-        public async Task<bool> ApplyAcceptedProjectionAsync(string tenantId, string directoryPath, CancellationToken ct = default)
+        public Task<bool> ApplyAcceptedProjectionAsync(string tenantId, string directoryPath, CancellationToken ct = default)
+            => ApplyAcceptedProjectionAsync(tenantId, directoryPath, consumeReservation: true, ct);
+
+        internal async Task<bool> ApplyAcceptedProjectionAsync(
+            string tenantId,
+            string directoryPath,
+            bool consumeReservation,
+            CancellationToken ct = default)
         {
             ValidateInputs(tenantId, directoryPath, out var normalizedDirectoryPath);
 
-            var state = await EnterStateAsync(tenantId, normalizedDirectoryPath, ct).ConfigureAwait(false);
+            var state = await EnterMaintenanceStateAsync(tenantId, normalizedDirectoryPath, ct).ConfigureAwait(false);
             try
             {
+                var snapshot = new QuotaMutationSnapshot(state);
                 var consumedReservation = false;
-                if (state.ReservationCount > 0)
+                if (consumeReservation && state.ReservationCount > 0)
                 {
                     state.ReservationCount--;
                     consumedReservation = true;
                 }
 
                 state.ProjectedCount++;
-                await PersistProjectedCountAsync(tenantId, normalizedDirectoryPath, state.ProjectedCount, ct).ConfigureAwait(false);
+                await PersistProjectedCountAsync(state, tenantId, normalizedDirectoryPath, snapshot, ct).ConfigureAwait(false);
 
                 _logger.LogDebug(
                     "Applied Accepted directory projection for {DirectoryPath}, Tenant={TenantId}: projected={ProjectedCount}, reservations={ReservationCount}, consumedReservation={ConsumedReservation}",
@@ -246,7 +280,7 @@ namespace Locus.Storage
             }
             finally
             {
-                state.Gate.Release();
+                ExitState(state);
             }
         }
 
@@ -255,13 +289,14 @@ namespace Locus.Storage
         {
             ValidateInputs(tenantId, directoryPath, out var normalizedDirectoryPath);
 
-            var state = await EnterStateAsync(tenantId, normalizedDirectoryPath, ct).ConfigureAwait(false);
+            var state = await EnterMaintenanceStateAsync(tenantId, normalizedDirectoryPath, ct).ConfigureAwait(false);
             try
             {
+                var snapshot = new QuotaMutationSnapshot(state);
                 if (state.ProjectedCount > 0)
                 {
                     state.ProjectedCount--;
-                    await PersistProjectedCountAsync(tenantId, normalizedDirectoryPath, state.ProjectedCount, ct).ConfigureAwait(false);
+                    await PersistProjectedCountAsync(state, tenantId, normalizedDirectoryPath, snapshot, ct).ConfigureAwait(false);
                 }
 
                 if (restoreReservation)
@@ -277,7 +312,7 @@ namespace Locus.Storage
             }
             finally
             {
-                state.Gate.Release();
+                ExitState(state);
             }
         }
 
@@ -286,7 +321,7 @@ namespace Locus.Storage
         {
             ValidateInputs(tenantId, directoryPath, out var normalizedDirectoryPath);
 
-            var state = await EnterStateAsync(tenantId, normalizedDirectoryPath, ct).ConfigureAwait(false);
+            var state = await EnterMaintenanceStateAsync(tenantId, normalizedDirectoryPath, ct).ConfigureAwait(false);
             try
             {
                 if (state.ProjectedCount == 0)
@@ -298,8 +333,9 @@ namespace Locus.Storage
                     return;
                 }
 
+                var snapshot = new QuotaMutationSnapshot(state);
                 state.ProjectedCount--;
-                await PersistProjectedCountAsync(tenantId, normalizedDirectoryPath, state.ProjectedCount, ct).ConfigureAwait(false);
+                await PersistProjectedCountAsync(state, tenantId, normalizedDirectoryPath, snapshot, ct).ConfigureAwait(false);
                 _logger.LogDebug(
                     "Applied DeleteSucceeded directory projection for {DirectoryPath}, Tenant={TenantId}: projected={ProjectedCount}, reservations={ReservationCount}",
                     normalizedDirectoryPath,
@@ -309,7 +345,7 @@ namespace Locus.Storage
             }
             finally
             {
-                state.Gate.Release();
+                ExitState(state);
             }
         }
 
@@ -318,11 +354,12 @@ namespace Locus.Storage
         {
             ValidateInputs(tenantId, directoryPath, out var normalizedDirectoryPath);
 
-            var state = await EnterStateAsync(tenantId, normalizedDirectoryPath, ct).ConfigureAwait(false);
+            var state = await EnterMaintenanceStateAsync(tenantId, normalizedDirectoryPath, ct).ConfigureAwait(false);
             try
             {
+                var snapshot = new QuotaMutationSnapshot(state);
                 state.ProjectedCount++;
-                await PersistProjectedCountAsync(tenantId, normalizedDirectoryPath, state.ProjectedCount, ct).ConfigureAwait(false);
+                await PersistProjectedCountAsync(state, tenantId, normalizedDirectoryPath, snapshot, ct).ConfigureAwait(false);
                 _logger.LogDebug(
                     "Rolled back DeleteSucceeded directory projection for {DirectoryPath}, Tenant={TenantId}: projected={ProjectedCount}, reservations={ReservationCount}",
                     normalizedDirectoryPath,
@@ -332,7 +369,7 @@ namespace Locus.Storage
             }
             finally
             {
-                state.Gate.Release();
+                ExitState(state);
             }
         }
 
@@ -344,11 +381,12 @@ namespace Locus.Storage
             if (count < 0)
                 throw new ArgumentException("Count cannot be negative", nameof(count));
 
-            var state = await EnterStateAsync(tenantId, normalizedDirectoryPath, ct).ConfigureAwait(false);
+            var state = await EnterMaintenanceStateAsync(tenantId, normalizedDirectoryPath, ct).ConfigureAwait(false);
             try
             {
+                var snapshot = new QuotaMutationSnapshot(state);
                 state.ProjectedCount = count;
-                await PersistProjectedCountAsync(tenantId, normalizedDirectoryPath, state.ProjectedCount, ct).ConfigureAwait(false);
+                await PersistProjectedCountAsync(state, tenantId, normalizedDirectoryPath, snapshot, ct).ConfigureAwait(false);
                 _logger.LogDebug(
                     "Reconciled directory quota for {DirectoryPath}, Tenant={TenantId}: projected={ProjectedCount}, reservations={ReservationCount}",
                     normalizedDirectoryPath,
@@ -358,25 +396,58 @@ namespace Locus.Storage
             }
             finally
             {
-                state.Gate.Release();
+                ExitState(state);
             }
         }
 
-        private async Task PersistProjectedCountAsync(string tenantId, string directoryPath, int projectedCount, CancellationToken ct)
+        private async Task PersistProjectedCountAsync(
+            DirectoryQuotaState state,
+            string tenantId,
+            string directoryPath,
+            QuotaMutationSnapshot snapshot,
+            CancellationToken ct)
         {
-            await _quotaStore.SetProjectedCountAsync(tenantId, directoryPath, projectedCount, ct).ConfigureAwait(false);
+            state.IsDirty = true;
+            try
+            {
+                await _quotaStore.SetProjectedCountAsync(tenantId, directoryPath, state.ProjectedCount, ct).ConfigureAwait(false);
+                state.IsDirty = false;
+            }
+            catch
+            {
+                snapshot.Restore(state);
+                throw;
+            }
         }
 
-        private async Task<DirectoryQuotaState> EnterStateAsync(string tenantId, string directoryPath, CancellationToken ct)
+        private Task<DirectoryQuotaState> EnterStateAsync(string tenantId, string directoryPath, CancellationToken ct)
+            => EnterStateCoreAsync(tenantId, directoryPath, false, false, ct);
+
+        private Task<DirectoryQuotaState> EnterReservationStateAsync(string tenantId, string directoryPath, CancellationToken ct)
+            => EnterStateCoreAsync(tenantId, directoryPath, false, true, ct);
+
+        private Task<DirectoryQuotaState> EnterMaintenanceStateAsync(string tenantId, string directoryPath, CancellationToken ct)
+            => EnterStateCoreAsync(tenantId, directoryPath, true, false, ct);
+
+        private async Task<DirectoryQuotaState> EnterStateCoreAsync(
+            string tenantId,
+            string directoryPath,
+            bool maintenance,
+            bool reservation,
+            CancellationToken ct)
         {
-            // Per-directory state objects are kept for the lifetime of the manager on purpose:
-            // evicting one while another caller already holds (or waits on) its gate would create a
-            // second live counter for the same directory and silently bypass the quota limit.
-            var tenantStates = _states.GetOrAdd(
-                tenantId,
-                _ => new ConcurrentDictionary<string, DirectoryQuotaState>(StringComparer.Ordinal));
-            var state = tenantStates.GetOrAdd(directoryPath, _ => new DirectoryQuotaState());
-            await state.Gate.WaitAsync(ct).ConfigureAwait(false);
+            var state = maintenance
+                ? await AcquirePinnedMaintenanceStateAsync(tenantId, directoryPath, ct).ConfigureAwait(false)
+                : await AcquirePinnedStateAsync(tenantId, directoryPath, reservation, ct).ConfigureAwait(false);
+            try
+            {
+                await state.Gate.WaitAsync(ct).ConfigureAwait(false);
+            }
+            catch
+            {
+                UnpinState(state);
+                throw;
+            }
 
             try
             {
@@ -397,14 +468,275 @@ namespace Locus.Storage
                     var quota = await _quotaStore.GetQuotaAsync(tenantId, directoryPath, ct).ConfigureAwait(false);
                     state.ProjectedCount = quota?.CurrentCount ?? 0;
                     state.Generation = generation;
+                    state.IsDirty = false;
                 }
 
                 return state;
             }
             catch
             {
-                state.Gate.Release();
+                ExitState(state);
                 throw;
+            }
+        }
+
+        private async Task<DirectoryQuotaState> AcquirePinnedStateAsync(string tenantId, string directoryPath, bool reservation, CancellationToken ct)
+        {
+            var tenant = _states.GetOrAdd(tenantId, _ => new TenantQuotaStates());
+            var woken = false;
+            while (true)
+            {
+                CapacityWaiter waiter;
+                lock (tenant.Sync)
+                {
+                    if (ct.IsCancellationRequested)
+                    {
+                        if (woken)
+                            WakeOneWaiterLocked(tenant);
+                        ct.ThrowIfCancellationRequested();
+                    }
+
+                    if (tenant.States.TryGetValue(directoryPath, out var existing))
+                    {
+                        if (!reservation || !ReferenceEquals(tenant.OverflowState, existing))
+                        {
+                            DetachFromLruLocked(tenant, existing);
+                            existing.PinCount++;
+                            if (woken)
+                                WakeOneWaiterLocked(tenant);
+                            return existing;
+                        }
+
+                        if (TryReserveNormalStateSlotLocked(tenant))
+                        {
+                            tenant.OverflowState = null;
+                            existing.PinCount++;
+                            if (tenant.MaintenanceWaiters.First != null)
+                                WakeOneMaintenanceWaiterLocked(tenant);
+                            return existing;
+                        }
+                    }
+                    else if ((woken || tenant.CapacityWaiters.Count == 0)
+                        && TryReserveNormalStateSlotLocked(tenant))
+                    {
+                        var created = new DirectoryQuotaState(tenant, directoryPath) { PinCount = 1 };
+                        tenant.States.Add(directoryPath, created);
+                        return created;
+                    }
+
+                    woken = false;
+                    waiter = new CapacityWaiter();
+                    waiter.Node = tenant.CapacityWaiters.AddLast(waiter);
+                }
+
+                using (ct.Register(() => CancelCapacityWaiter(tenant, waiter)))
+                {
+                    await waiter.Completion.Task.ConfigureAwait(false);
+                }
+
+                woken = true;
+            }
+        }
+
+        private async Task<DirectoryQuotaState> AcquirePinnedMaintenanceStateAsync(string tenantId, string directoryPath, CancellationToken ct)
+        {
+            var tenant = _states.GetOrAdd(tenantId, _ => new TenantQuotaStates());
+            var woken = false;
+            while (true)
+            {
+                CapacityWaiter waiter;
+                lock (tenant.Sync)
+                {
+                    if (ct.IsCancellationRequested)
+                    {
+                        if (woken && CanAdmitMaintenanceLocked(tenant))
+                            WakeOneMaintenanceWaiterLocked(tenant);
+                        ct.ThrowIfCancellationRequested();
+                    }
+
+                    if (tenant.States.TryGetValue(directoryPath, out var existing))
+                    {
+                        DetachFromLruLocked(tenant, existing);
+                        existing.PinCount++;
+                        if (woken && CanAdmitMaintenanceLocked(tenant))
+                            WakeOneMaintenanceWaiterLocked(tenant);
+                        return existing;
+                    }
+
+                    if (woken || tenant.MaintenanceWaiters.Count == 0)
+                    {
+                        if (TryReserveNormalStateSlotLocked(tenant))
+                        {
+                            var created = new DirectoryQuotaState(tenant, directoryPath) { PinCount = 1 };
+                            tenant.States.Add(directoryPath, created);
+                            if (woken && CanAdmitMaintenanceLocked(tenant))
+                                WakeOneMaintenanceWaiterLocked(tenant);
+                            return created;
+                        }
+
+                        if (tenant.OverflowState == null)
+                        {
+                            var created = new DirectoryQuotaState(tenant, directoryPath) { PinCount = 1 };
+                            tenant.States.Add(directoryPath, created);
+                            tenant.OverflowState = created;
+                            return created;
+                        }
+                    }
+
+                    woken = false;
+                    waiter = new CapacityWaiter();
+                    waiter.Node = tenant.MaintenanceWaiters.AddLast(waiter);
+                }
+
+                using (ct.Register(() => CancelWaiter(tenant, tenant.MaintenanceWaiters, waiter)))
+                {
+                    await waiter.Completion.Task.ConfigureAwait(false);
+                }
+
+                woken = true;
+            }
+        }
+
+        private DirectoryQuotaState? TryPinExistingState(string tenantId, string directoryPath)
+        {
+            if (!_states.TryGetValue(tenantId, out var tenant))
+                return null;
+
+            lock (tenant.Sync)
+            {
+                if (!tenant.States.TryGetValue(directoryPath, out var state))
+                    return null;
+
+                DetachFromLruLocked(tenant, state);
+                state.PinCount++;
+                return state;
+            }
+        }
+
+        private static void DetachFromLruLocked(TenantQuotaStates tenant, DirectoryQuotaState state)
+        {
+            if (state.LruNode == null)
+                return;
+
+            tenant.Lru.Remove(state.LruNode);
+            state.LruNode = null;
+        }
+
+        private static bool TryEvictOneLocked(TenantQuotaStates tenant)
+        {
+            var node = tenant.Lru.First;
+            if (node == null)
+                return false;
+
+            tenant.Lru.RemoveFirst();
+            var state = node.Value;
+            state.LruNode = null;
+            tenant.States.Remove(state.Key);
+            return true;
+        }
+
+        private static int NormalStateCountLocked(TenantQuotaStates tenant)
+        {
+            return tenant.States.Count - (tenant.OverflowState != null ? 1 : 0);
+        }
+
+        private static bool TryReserveNormalStateSlotLocked(TenantQuotaStates tenant)
+        {
+            return NormalStateCountLocked(tenant) < MaxStatesPerTenant || TryEvictOneLocked(tenant);
+        }
+
+        private static bool CanAdmitMaintenanceLocked(TenantQuotaStates tenant)
+        {
+            return tenant.OverflowState == null
+                || NormalStateCountLocked(tenant) < MaxStatesPerTenant
+                || tenant.Lru.First != null;
+        }
+
+        private static void WakeOneWaiterLocked(TenantQuotaStates tenant)
+        {
+            WakeOneWaiterLocked(tenant.CapacityWaiters);
+        }
+
+        private static void WakeOneMaintenanceWaiterLocked(TenantQuotaStates tenant)
+        {
+            WakeOneWaiterLocked(tenant.MaintenanceWaiters);
+        }
+
+        private static void WakeOneWaiterLocked(LinkedList<CapacityWaiter> waiters)
+        {
+            while (waiters.First != null)
+            {
+                var node = waiters.First!;
+                waiters.RemoveFirst();
+                var waiter = node.Value;
+                waiter.Node = null;
+                if (waiter.Completion.TrySetResult(true))
+                    return;
+            }
+        }
+
+        private static void CancelCapacityWaiter(TenantQuotaStates tenant, CapacityWaiter waiter)
+        {
+            CancelWaiter(tenant, tenant.CapacityWaiters, waiter);
+        }
+
+        private static void CancelWaiter(TenantQuotaStates tenant, LinkedList<CapacityWaiter> waiters, CapacityWaiter waiter)
+        {
+            lock (tenant.Sync)
+            {
+                if (waiter.Node != null)
+                {
+                    if (waiter.Node.List != null)
+                        waiters.Remove(waiter.Node);
+                    waiter.Node = null;
+                }
+            }
+
+            waiter.Completion.TrySetCanceled();
+        }
+
+        private static void ExitState(DirectoryQuotaState state)
+        {
+            state.Gate.Release();
+            UnpinState(state);
+        }
+
+        private static void UnpinState(DirectoryQuotaState state)
+        {
+            var tenant = state.Tenant;
+            lock (tenant.Sync)
+            {
+                state.PinCount--;
+                if (state.PinCount != 0)
+                    return;
+
+                if (ReferenceEquals(tenant.OverflowState, state))
+                {
+                    if (!state.IsClean)
+                        return;
+
+                    if (state.LruNode != null)
+                    {
+                        tenant.Lru.Remove(state.LruNode);
+                        state.LruNode = null;
+                    }
+
+                    tenant.States.Remove(state.Key);
+                    tenant.OverflowState = null;
+                    WakeOneMaintenanceWaiterLocked(tenant);
+                    return;
+                }
+
+                if (!state.IsClean)
+                    return;
+
+                if (state.LruNode == null)
+                    state.LruNode = tenant.Lru.AddLast(state);
+
+                if (tenant.CapacityWaiters.First != null)
+                    WakeOneWaiterLocked(tenant);
+                else if (tenant.MaintenanceWaiters.First != null)
+                    WakeOneMaintenanceWaiterLocked(tenant);
             }
         }
 
@@ -416,8 +748,64 @@ namespace Locus.Storage
             normalizedDirectoryPath = DirectoryPathNormalizer.Normalize(directoryPath);
         }
 
+        private sealed class TenantQuotaStates
+        {
+            public object Sync { get; } = new object();
+
+            public Dictionary<string, DirectoryQuotaState> States { get; } = new Dictionary<string, DirectoryQuotaState>(StringComparer.Ordinal);
+
+            public LinkedList<DirectoryQuotaState> Lru { get; } = new LinkedList<DirectoryQuotaState>();
+
+            public LinkedList<CapacityWaiter> CapacityWaiters { get; } = new LinkedList<CapacityWaiter>();
+
+            public LinkedList<CapacityWaiter> MaintenanceWaiters { get; } = new LinkedList<CapacityWaiter>();
+
+            public DirectoryQuotaState? OverflowState { get; set; }
+        }
+
+        private sealed class CapacityWaiter
+        {
+            public TaskCompletionSource<bool> Completion { get; } = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            public LinkedListNode<CapacityWaiter>? Node { get; set; }
+        }
+
+        private readonly struct QuotaMutationSnapshot
+        {
+            public QuotaMutationSnapshot(DirectoryQuotaState state)
+            {
+                ProjectedCount = state.ProjectedCount;
+                ReservationCount = state.ReservationCount;
+                IsDirty = state.IsDirty;
+            }
+
+            private int ProjectedCount { get; }
+
+            private int ReservationCount { get; }
+
+            private bool IsDirty { get; }
+
+            public void Restore(DirectoryQuotaState state)
+            {
+                state.ProjectedCount = ProjectedCount;
+                state.ReservationCount = ReservationCount;
+                state.IsDirty = IsDirty;
+                state.Initialized = false;
+            }
+        }
+
         private sealed class DirectoryQuotaState
         {
+            public DirectoryQuotaState(TenantQuotaStates tenant, string key)
+            {
+                Tenant = tenant;
+                Key = key;
+            }
+
+            public TenantQuotaStates Tenant { get; }
+
+            public string Key { get; }
+
             public SemaphoreSlim Gate { get; } = new SemaphoreSlim(1, 1);
 
             public int ProjectedCount { get; set; }
@@ -426,7 +814,15 @@ namespace Locus.Storage
 
             public bool Initialized { get; set; }
 
+            public bool IsDirty { get; set; }
+
             public long Generation { get; set; }
+
+            public int PinCount { get; set; }
+
+            public LinkedListNode<DirectoryQuotaState>? LruNode { get; set; }
+
+            public bool IsClean => !IsDirty && ReservationCount == 0;
         }
     }
 }

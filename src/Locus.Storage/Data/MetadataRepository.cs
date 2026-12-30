@@ -1,13 +1,16 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Data;
 using System.Data.Common;
 using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using System.IO;
 using System.IO.Abstractions;
 using System.Linq;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Threading;
 using System.Threading.Channels;
 using System.Threading.Tasks;
@@ -82,6 +85,7 @@ namespace Locus.Storage.Data
         // Per-tenant SQLite connections (using Lazy for thread-safe initialization)
         private readonly ConcurrentDictionary<string, Lazy<SqliteConnection>> _databases;
         private readonly ConcurrentDictionary<string, object> _databaseLocks;
+        private readonly ConditionalWeakTable<SqliteConnection, FileWriteCommandScope> _batchCommandScopes = new();
         // Cache hydration is a tenant lifecycle, independent of connection lifetime.
         private readonly ConcurrentDictionary<string, object> _cacheMutationLocks = new();
         private readonly ConcurrentDictionary<string, bool> _hydratedTenants = new();
@@ -5388,30 +5392,68 @@ LIMIT @limit;";
         private void ExecuteBatchCoreNoLock(string tenantId, IReadOnlyList<PersistenceOperation> ops)
         {
             var conn = GetDatabase(tenantId);
+            var commands = GetBatchCommandScope(conn);
+            var retainCommands = false;
 
             using (var txn = conn.BeginTransaction())
             {
                 try
                 {
-                    using (var commands = new FileWriteCommandScope(conn, txn))
+                    commands.AttachTransaction(txn);
+                    foreach (var op in ops)
                     {
-                        foreach (var op in ops)
-                        {
-                            if (op.IsDelete)
-                                commands.ExecuteDelete(op.FileKey);
-                            else
-                                commands.ExecuteUpsert(op.Metadata!);
-                        }
+                        if (op.IsDelete)
+                            commands.ExecuteDelete(op.FileKey);
+                        else
+                            commands.ExecuteUpsert(op.Metadata!);
                     }
 
+                    retainCommands = commands.Release();
                     txn.Commit();
                 }
                 catch
                 {
+                    DiscardBatchCommandScope(conn, commands);
                     txn.Rollback();
                     throw;
                 }
             }
+
+            if (!retainCommands)
+                DiscardBatchCommandScope(conn, commands);
+        }
+
+        private FileWriteCommandScope GetBatchCommandScope(SqliteConnection connection)
+        {
+            if (_batchCommandScopes.TryGetValue(connection, out var scope))
+                return scope;
+
+            scope = new FileWriteCommandScope(connection, prepareCommands: true);
+            _batchCommandScopes.Add(connection, scope);
+            connection.StateChange += OnBatchCommandConnectionStateChanged;
+            return scope;
+        }
+
+        private void DiscardBatchCommandScope(SqliteConnection connection, FileWriteCommandScope scope)
+        {
+            if (_batchCommandScopes.TryGetValue(connection, out var cached) && ReferenceEquals(cached, scope))
+            {
+                _batchCommandScopes.Remove(connection);
+                connection.StateChange -= OnBatchCommandConnectionStateChanged;
+            }
+
+            scope.Dispose();
+        }
+
+        private void OnBatchCommandConnectionStateChanged(object? sender, StateChangeEventArgs e)
+        {
+            if (e.CurrentState != ConnectionState.Closed || sender is not SqliteConnection connection)
+                return;
+
+            if (_batchCommandScopes.TryGetValue(connection, out var scope))
+                DiscardBatchCommandScope(connection, scope);
+            else
+                connection.StateChange -= OnBatchCommandConnectionStateChanged;
         }
 
         private bool IsNestedTransactionException(InvalidOperationException ex)
@@ -5738,6 +5780,32 @@ VALUES (
                 _metadataJson = _command.Parameters.Add("@metadata_json", SqliteType.Text);
             }
 
+            internal void Prepare()
+            {
+                _command.Prepare();
+            }
+
+            internal void SetTransaction(SqliteTransaction transaction)
+            {
+                _command.Transaction = transaction;
+            }
+
+            internal bool ReleaseParameters()
+            {
+                var hasLargeString = false;
+                for (var i = 0; i < _command.Parameters.Count; i++)
+                {
+                    var parameter = _command.Parameters[i];
+                    if (parameter.Value is string value && IsLargeRetainedString(value))
+                        hasLargeString = true;
+
+                    parameter.Value = DBNull.Value;
+                }
+
+                _command.Transaction = null;
+                return hasLargeString;
+            }
+
             internal bool Execute(FileMetadata m)
             {
                 var metadata = m.Metadata;
@@ -5776,24 +5844,58 @@ VALUES (
             return value.HasValue ? (object)value.Value.ToString("O") : DBNull.Value;
         }
 
+        private const int MaxRetainedParameterStringBytes = 64 * 1024;
+
+        private static bool IsLargeRetainedString(string value)
+        {
+            if (value.Length > MaxRetainedParameterStringBytes)
+                return true;
+            if (value.Length <= MaxRetainedParameterStringBytes / 4)
+                return false;
+            return Encoding.UTF8.GetByteCount(value) > MaxRetainedParameterStringBytes;
+        }
+
         private sealed class FileWriteCommandScope : IDisposable
         {
             private readonly SqliteConnection _connection;
-            private readonly SqliteTransaction _transaction;
+            private readonly bool _prepareCommands;
+            private SqliteTransaction? _transaction;
             private FileUpsertCommand? _upsertCommand;
             private SqliteCommand? _deleteCommand;
             private SqliteParameter? _deleteFileKey;
+            private bool _disposed;
 
             public FileWriteCommandScope(SqliteConnection connection, SqliteTransaction transaction)
+                : this(connection, prepareCommands: false)
+            {
+                _transaction = transaction;
+            }
+
+            public FileWriteCommandScope(SqliteConnection connection, bool prepareCommands)
             {
                 _connection = connection;
+                _prepareCommands = prepareCommands;
+            }
+
+            public void AttachTransaction(SqliteTransaction transaction)
+            {
+                if (_disposed)
+                    throw new ObjectDisposedException(nameof(FileWriteCommandScope));
+
                 _transaction = transaction;
+                _upsertCommand?.SetTransaction(transaction);
+                if (_deleteCommand != null)
+                    _deleteCommand.Transaction = transaction;
             }
 
             public void ExecuteUpsert(FileMetadata metadata)
             {
                 if (_upsertCommand == null)
-                    _upsertCommand = new FileUpsertCommand(_connection, _transaction);
+                {
+                    _upsertCommand = new FileUpsertCommand(_connection, RequireTransaction());
+                    if (_prepareCommands)
+                        _upsertCommand.Prepare();
+                }
 
                 _upsertCommand.Execute(metadata);
             }
@@ -5803,22 +5905,61 @@ VALUES (
                 if (_deleteCommand == null)
                 {
                     _deleteCommand = _connection.CreateCommand();
-                    _deleteCommand.Transaction = _transaction;
+                    _deleteCommand.Transaction = RequireTransaction();
                     _deleteCommand.CommandText = DeleteFileSql;
                     _deleteFileKey = _deleteCommand.Parameters.Add("@file_key", SqliteType.Text);
+                    if (_prepareCommands)
+                        _deleteCommand.Prepare();
                 }
 
                 _deleteFileKey!.Value = fileKey;
                 _deleteCommand.ExecuteNonQuery();
             }
 
+            public bool Release()
+            {
+                var hasLargeString = _upsertCommand?.ReleaseParameters() ?? false;
+                if (_deleteCommand != null)
+                {
+                    if (_deleteFileKey != null)
+                    {
+                        if (_deleteFileKey.Value is string fileKey && IsLargeRetainedString(fileKey))
+                            hasLargeString = true;
+                        _deleteFileKey.Value = DBNull.Value;
+                    }
+
+                    _deleteCommand.Transaction = null;
+                }
+
+                _transaction = null;
+                return !hasLargeString;
+            }
+
+            private SqliteTransaction RequireTransaction()
+            {
+                return _transaction
+                    ?? throw new InvalidOperationException("FileWriteCommandScope requires an active transaction.");
+            }
+
             public void Dispose()
             {
+                if (_disposed)
+                    return;
+
+                _disposed = true;
+                _transaction = null;
+                _upsertCommand?.ReleaseParameters();
+                if (_deleteCommand != null)
+                {
+                    if (_deleteFileKey != null)
+                        _deleteFileKey.Value = DBNull.Value;
+                    _deleteCommand.Transaction = null;
+                }
+                _deleteFileKey = null;
                 _upsertCommand?.Dispose();
                 _deleteCommand?.Dispose();
                 _upsertCommand = null;
                 _deleteCommand = null;
-                _deleteFileKey = null;
             }
         }
 

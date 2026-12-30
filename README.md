@@ -30,11 +30,12 @@ matching the consuming project's target framework, and each asset declares a mat
 | `net10.0` | `[10.0.0,11.0.0)` (`System.Text.Json` is `[10.0.16,11.0.0)`) | `[10.0.0,11.0.0)` | `[3.0.5,)` |
 
 The table lists the project and restore dependency ranges declared by Locus, not necessarily the
-dependency groups inside the packed `.nupkg`. In the verified 2.3.0 package, the .NET SDK prunes
-`System.Text.Json`, `System.Threading.Channels`, and `System.Diagnostics.DiagnosticSource` from the
-`net8.0`/`net9.0`/`net10.0` dependency groups because those assemblies ship in the shared framework;
-on `netstandard2.0` they are included explicitly. Keep the consuming .NET runtime patched, since
-those shared-framework assemblies come from the runtime.
+dependency groups inside the packed `.nupkg`. When a 2.3.0 package is built with the .NET SDK, the
+SDK prunes `System.Text.Json`, `System.Threading.Channels`, and
+`System.Diagnostics.DiagnosticSource` from the `net8.0`/`net9.0`/`net10.0` dependency groups
+because those assemblies ship in the shared framework. On `netstandard2.0` they are included
+explicitly. Keep the consuming .NET runtime patched, since those shared-framework assemblies come
+from the runtime.
 
 Dependency declarations use ranges rather than pinned patch versions: the lower bound drops to that
 TFM's first version, except where security fixes raise it (net8's `System.Text.Json` starts at
@@ -56,31 +57,17 @@ consumes it, NuGet resolves the application's own target framework asset instead
 
 ## Upgrading to 2.3.0
 
-Locus 2.3.0 is a backward-compatible minor release. No manual database migration or configuration
-change is required.
+2.3.0 adds durable projection generation and pending-completion recovery on the built-in projection path. Follow the [v2.3.0 upgrade checklist](docs/upgrading-to-2.3.0.md) for detailed procedures.
 
-- **Queue projection concurrency** - `QueueEventJournal.MaxConcurrentTenantProjections` defaults to
-  `1`, which projects tenants sequentially; every value keeps per-tenant journal projection
-  serialized. Set a value greater than `1` to opt into bounded cross-tenant parallelism;
-  `MaxTenantsPerCycle` and `MaxProjectionTimePerCycle` still bound each cycle, and non-positive
-  values are rejected.
-- **Complete snapshots and rebuild guard** - Projection snapshots now capture complete hot and cold
-  metadata. Rebuild after journal compaction requires a valid snapshot; a missing, malformed, or
-  inconsistent snapshot is rejected without clearing existing rows.
-- **Tenant-scoped persistence and fixes** - Persistence and recovery operations are scoped to the
-  tenant being processed, and cancellation, file-lease, and quota handling fixes reduce cross-tenant
-  interference and stale state.
-- **Import-operation index** - The built-in metadata store creates a SQLite expression index for
-  import-operation lookups on demand the first time a tenant is queried. This requires SQLite JSON
-  support (`json_valid`/`json_extract`) and adds a one-time index build cost per tenant; no manual
-  migration is needed because the index is created with `CREATE INDEX IF NOT EXISTS`. Custom metadata
-  or projection stores that do not implement the import-operation index contract keep the existing
-  fallback behavior.
-- **Verification** - Run tests through Microsoft.Testing.Platform with
-  `dotnet test --solution Locus.slnx` (or
-  `dotnet test --project tests/Locus.Storage.Tests/Locus.Storage.Tests.csproj` for one project), and
-  run benchmarks with `dotnet run -c Release --project tests/Locus.Benchmarks -- ...` (using
-  `--filter` for a specific benchmark class).
+- **Configuration** - No JSON migration is required. `Locus.QueueEventJournal.MaxConcurrentTenantProjections` is a new optional setting that defaults to `1`. The sample configuration sets `AckMode` to `Async`. The library default is `Durable`. Existing snapshots that pass validation remain readable, and generation `0` covers legacy state.
+- **FileWatcher patterns** - v2.3.0 fixes `FileWatchers[].FilePatterns` configuration binding, where v2.2.3 could prepend an unintended wildcard `*` to configured filters. The v2.3.0 default list is empty and still matches all files when omitted or empty. Explicit image patterns restrict scanning unless `*` is supplied. Before enabling watchers, audit stored watcher configurations and effective patterns, especially with `PostImportAction=Delete` or `PostImportAction=Move`. An intentional explicit `*` still matches everything. This binding fix requires no schema changes.
+- **Legacy snapshots** - Old v2.2.3 built-in snapshots can omit cold metadata rows even when they are valid. A compacted journal cannot recover those rows. Keep an untouched copy of the legacy snapshot until a verified replacement exists.
+- **Backup and writers** - Back up the full healthy database, queue, quota, and file set together before the upgrade. Run one quiesced writer per tenant. Do not run mixed v2.2.3 and v2.3.0 writers together. Do not perform an in-place downgrade.
+- **Verification** - Run `ReplayTenantAsync` and then a fresh verified `SnapshotTenantAsync` before relying on any rebuild. Pending completion is eventually consistent across metadata, quotas, cursor, and reservations. Confirm healthy tenant state and quota counts before removing old backups.
+- **Schema and storage** - Startup applies writable schema and index updates, and normal operation still requires a writable metadata directory. `JournalMode=OFF` maps to `DELETE` for quota and rebuild staging connections. Quota paging is available through `DirectoryQuotaRepository.OpenPageReaderAsync`, and prompt disposal avoids holding WAL frames.
+- **Rollback** - Restore the matching backup as a set and account for new writes made since that backup.
+
+See [`docs/storage-lifecycle-overview.md`](docs/storage-lifecycle-overview.md) for generation, cursor, pending-completion, and quota paging details, and [`docs/storage-scale-roadmap.md`](docs/storage-scale-roadmap.md) for scale stages and evidence.
 
 ## Key Concepts
 
@@ -124,6 +111,42 @@ var fileInfo = await storagePool.GetFileInfoAsync(tenant, fileKey, ct);
 var location = await storagePool.GetFileLocationAsync(tenant, fileKey, ct);
 // Returns: FileLocation { FileKey, VolumeId, PhysicalPath, Status, RetryCount, ... }
 ```
+
+### Directory Quota Paging and Pressure
+
+For large tenants, enumerate persisted quota rows with `DirectoryQuotaRepository.OpenPageReaderAsync`
+and dispose the returned reader. `GetAllAsync` materializes all rows under the tenant database lock
+and is intended for smaller result sets.
+
+```csharp
+using var reader = await quotaRepository.OpenPageReaderAsync(tenantId, ct);
+while (true)
+{
+    var page = await reader.ReadNextAsync(DirectoryQuotaRepository.MaxPageSize, ct);
+    if (page.Count == 0)
+        break;
+
+    foreach (var quota in page)
+    {
+        // Stable point-in-time snapshot as of reader open.
+    }
+}
+
+// Materialized alternative. Memory use and lock hold time grow with tenant cardinality.
+var allQuotas = await quotaRepository.GetAllAsync(tenantId, ct);
+```
+
+The reader flushes dirty live counters, pins a private read-only SQLite transaction, releases
+repository locks before returning, and must be disposed to release its connection and transaction.
+Under WAL journaling it does not hold repository locks or block writers, but the pinned snapshot
+retains WAL frames and can delay checkpoint truncation. In non-WAL journal modes an open read
+transaction can block writers or checkpointing. Repository cache and atomic-counter maps use
+4096/3072 watermarks and trim after 1024 insertions or on flush, paging snapshot, and pressure.
+When dirty counters cannot be flushed during a pressure trim, new directory keys for that tenant are
+rejected with a back-pressure `InvalidOperationException` while existing keys remain usable.
+`DirectoryQuotaManager` bounds normal states at 4096 per tenant, and normal callers wait on capacity
+backpressure when no clean unpinned state can be evicted. Maintenance may use one extra overflow
+state.
 
 ## Architecture
 
@@ -177,15 +200,33 @@ sequenceDiagram
 ### Key Design Decisions
 
 - **Unified API**: IStoragePool combines file storage and queue processing in one interface
-- **Per-Tenant SQLite**: Each tenant has an isolated subdirectory with `metadata.db` and `quotas.db`
+- **Per-Tenant SQLite** - Each tenant has isolated subdirectories under the configured roots. See the layout below.
 - **Active-Data Caching**: Only cache files in Pending/Processing/Failed states
 - **Completed Files**: Move through `Completed` / `DeleteRequested` and are reaped by background cleanup
-- **Atomic Quota Operations**: Lock-free CAS counters + Write-Behind timer ensure concurrency safety
+- **In-Process Quota Counters** - Per-tenant synchronization and CAS counters coordinate quota admission and write-behind persistence in one process. Metadata, quota, cursor, and reservations are separate resources with eventual consistency, not one cross-database atomic transaction.
 - **Startup Volume Configuration**: Storage volumes are configured at startup and managed internally
+
+Tenant-specific SQLite and queue roots use one directory per tenant under `MetadataDirectory`,
+`QuotaDirectory`, and `QueueDirectory`.
+
+```csharp
+builder
+    .WithMetadataDirectory("./locus-metadata")
+    .WithQuotaDirectory("./locus-quota")
+    .WithQueueEventJournalOptions(options => options.QueueDirectory = "./locus-queue");
+
+// Per-tenant layout
+// {MetadataDirectory}/{tenantId}/metadata.db
+// {QuotaDirectory}/{tenantId}/quotas.db
+// {QueueDirectory}/{tenantId}/queue.log
+// {QueueDirectory}/{tenantId}/queue.state.json
+// {QueueDirectory}/{tenantId}/projector.cursor.json
+// {QueueDirectory}/{tenantId}/projection.snapshot.json
+```
 
 ## Durable Queue and Recovery Model
 
-Locus separates file content, queue-state durability, and queryable projections into different layers:
+Locus separates file content, durable queue state, and queryable projections into different layers.
 
 - **Physical files on storage volumes** hold the actual bytes
 - **Per-tenant `queue.log`** stores durable queue-state transitions such as `Accepted`,
@@ -194,16 +235,17 @@ Locus separates file content, queue-state durability, and queryable projections 
 - **Per-tenant SQLite projections** (`metadata.db` and `quotas.db`) provide the current queryable state
 - **In-memory caches** keep hot-path reads, leasing, and quota checks fast
 
-This means SQLite is still operationally important, but it is no longer the only durable truth:
+SQLite remains operationally important, but durable state is layered across physical files, the queue journal, and rebuildable projections.
 
 - file bytes are durable on the storage volumes
-- queue-state transitions are durable in `queue.log`
+- queue-state transitions are durable in `queue.log` according to the configured `AckMode`
 - SQLite stores rebuildable local projections used by normal reads, scheduling, cleanup, and reconciliation
+- metadata, quota, cursor, and reservation updates are eventually consistent and are not one cross-database atomic transaction
 
-Direct file reads should therefore be understood as:
+Direct file reads should therefore be understood as
 
 - metadata lookup is memory-first in the current process
-- SQLite is the projection persistence and rebuild source, not the file-content store
+- SQLite is the persistent projection used by normal reads and restart recovery, not the file-content store or the only rebuild source
 - file bytes are always read from the mounted storage volume, never from SQLite blobs
 
 For a full lifecycle walkthrough, including orphan recovery, startup rebuild, timeout reset, and delete
@@ -244,29 +286,54 @@ configuration guidance.
 ## Queue Journal Growth and Compaction
 
 `queue.log` is append-only during normal operation, so it grows as files move through the queue lifecycle.
-To avoid unbounded growth, journal compaction is enabled by default.
-
-Compaction only runs when all of the following are true:
+Journal compaction is enabled by default and trims the projected prefix only when all of the following hold.
 
 1. The queue projector has caught up to the current tenant journal tail
 2. The processed byte range since the current base offset is at least `MinBytesBeforeCompaction`
-3. A projection snapshot has been saved so rebuild can continue from snapshot + journal tail replay
+3. A fresh projection snapshot covering the projected cursor is saved first. Snapshot persistence failure skips compaction for that cycle.
 
-Default behavior (library defaults; the sample configuration raises the byte thresholds):
+Default behavior (library defaults, the sample configuration raises the byte thresholds)
 
 - `EnableCompaction = true`
 - `EnableAutomaticSnapshots = true`
 - `MinBytesBeforeCompaction = 4 MB` (`32 MB` in the sample configuration)
 - `MinBytesBeforeAutomaticSnapshot = 1 MB` (`8 MB` in the sample configuration)
 
-When compaction runs, the already-projected prefix of `queue.log` is trimmed away. If the entire file has
-already been projected, the tenant journal is truncated to an empty file and its base/tail offsets advance.
+When compaction runs, the prefix covered by the saved snapshot is trimmed away. If the entire
+journal has been projected, the tenant journal is truncated to a new empty file and its base and
+tail offsets advance. Snapshot publication and journal compaction are separate file operations
+serialized per tenant by the maintenance gate, not one atomic transaction. Compaction uses a
+compaction marker and atomic file replacement for crash recovery, but it does not guarantee a hard
+maximum journal size under crashes, snapshot failures, disabled compaction, or shadow mode.
 
-The sample appsettings file currently favors high-throughput image ingestion: `AckMode = Async`,
-`JournalFormat = BinaryV1`, larger projection batches, and `ForceFlushAfterWrite = false` on the first
-sample volume. Deployments that need stronger "success returned means flushed" semantics should evaluate
-`AckMode = Durable` or `Balanced`, and set critical volumes to `ForceFlushAfterWrite = true`, which
-fsyncs each written file to the storage device before the write completes.
+`QueueEventJournalOptions.AckMode` controls when append acknowledgements return. The library default
+is `Durable`, which acknowledges after the current micro-batch is written and flushed. `Balanced`
+acknowledges after the write while the flush may be deferred by `BalancedFlushWindow`. `Async`
+acknowledges after enqueueing before the background writer flushes. These flush helpers use
+best-effort OS flush (`Flush(true)` when the underlying stream supports it) and do not make physical
+file content, metadata projection, quota, and journal updates one atomic transaction.
+
+The sample appsettings file favors high-throughput image ingestion with `AckMode = Async`,
+`JournalFormat = BinaryV1`, larger projection batches, and `ForceFlushAfterWrite = false` on the
+first sample volume. `ForceFlushAfterWrite = true` requests a flush of each written physical file
+before the write returns. Even `AckMode = Durable` with `ForceFlushAfterWrite = true` does not make
+projection, quota, and cursor state durable, and `AckMode = Async` allows process or host failure to
+lose journal appends acknowledged before flush. Evaluate these settings for each workload.
+
+```csharp
+var journalOptions = new QueueEventJournalOptions
+{
+    // Acknowledge after the current micro-batch is written and flushed.
+    AckMode = QueueEventJournalAckMode.Durable,
+    // Balanced acknowledges after the write, with flush deferred up to BalancedFlushWindow.
+    // Async acknowledges after enqueueing, before the background writer flushes.
+};
+
+var volume = new VolumeConfiguration
+{
+    ForceFlushAfterWrite = true, // Best-effort flush of each physical file write.
+};
+```
 
 ## Configuration Reference
 
@@ -276,6 +343,8 @@ Runtime options are bound from the `Locus` section. Keep these files aligned whe
 - [`samples/Locus.Sample.Console/appsettings.json`](samples/Locus.Sample.Console/appsettings.json) - runnable sample
 - [`docs/appsettings-sample-reference.md`](docs/appsettings-sample-reference.md) - field-by-field reference
 - [`docs/statistics.md`](docs/statistics.md) - statistics model, measurement names, and query/output examples
+- [`docs/storage-lifecycle-overview.md`](docs/storage-lifecycle-overview.md) - lifecycle, projection generation, quota paging, and recovery boundaries
+- [`docs/storage-scale-roadmap.md`](docs/storage-scale-roadmap.md) - scale hardening stage scope, measured evidence, and disabled experimental paths
 
 The current sample includes the major runtime surfaces:
 
@@ -284,6 +353,9 @@ The current sample includes the major runtime surfaces:
 - `Statistics` controls optional in-process aggregation, retained dimensions, and Locus-owned summary
   output.
 - `Sqlite` controls WAL mode, synchronous behavior, cache size, busy timeout, and checkpoint policy.
+  When `JournalMode=OFF`, built-in quota connections and the metadata projection rebuild staging
+  connection use `DELETE` without mutating the caller options. Other connections keep the configured
+  mode, and low synchronous levels or memory journals can lose data.
 - `RetryPolicy`, `Volumes`, `Tenants`, and `FileWatchers` define retry cadence, physical storage,
   tenant bootstrap, and directory import behavior.
 - `SourceCleanup` controls the independent watcher source-file cleanup queue. When enabled, it stores
@@ -300,6 +372,12 @@ The current sample includes the major runtime surfaces:
 `CleanupOptions.CleanupJunkFiles` enables a background recursive sweep for common system files such as
 `Thumbs.db`, `.DS_Store`, and `desktop.ini`. `JunkFileCleanupInterval` controls the minimum time between
 those heavier volume scans, independent from the normal status cleanup cadence.
+
+Internal experimental switches (`QueueEventJournalOptions.SnapshotBlockShadowMode`,
+`MetadataRepository.DurableProjectionTrackingEnabled`, and
+`MetadataRepository.PrivateEmptyRebuildEnabled`) are code-internal, not appsettings, and remain
+disabled by default. Stages 2 through 4 in the roadmap are experimental and not required for normal
+operation.
 
 Orphaned-metadata reconciliation runs on its own schedule (`OrphanMetadataCleanupInterval`, default 15
 minutes) rather than inside the main cleanup loop, so a full tenant walk cannot delay completed-file
@@ -675,9 +753,11 @@ dotnet pack src/Locus/Locus.csproj -c Release
 ## Documentation
 
 ### Core Documentation
+- **[v2.3.0 upgrade checklist](docs/upgrading-to-2.3.0.md)** - Step-by-step upgrade, verification, and rollback procedures
 - **[docs/appsettings-sample-reference.md](docs/appsettings-sample-reference.md)** - Current appsettings field reference with JSONC-style comments
 - **[docs/statistics.md](docs/statistics.md)** - Locus statistics model, configuration, measurements, and query/output examples
-- **[docs/storage-lifecycle-overview.md](docs/storage-lifecycle-overview.md)** - End-to-end lifecycle, projection, recovery, and cleanup flow
+- **[docs/storage-lifecycle-overview.md](docs/storage-lifecycle-overview.md)** - End-to-end lifecycle, projection generation, cursor and pending recovery, quota paging, and cleanup flow
+- **[docs/storage-scale-roadmap.md](docs/storage-scale-roadmap.md)** - Scale hardening stage scope, measured evidence, and experimental path boundaries
 - **[docs/queue-journal-observability.md](docs/queue-journal-observability.md)** - Queue journal metrics, state files, and recovery signals
 
 ### Sample Projects

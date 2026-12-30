@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Concurrent;
+using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
 using Locus.Core.Abstractions;
@@ -18,10 +19,62 @@ namespace Locus.Storage
         private readonly IQuotaProjectionStore _quotaStore;
         private readonly ILogger<TenantQuotaManager> _logger;
         private readonly ConcurrentDictionary<string, TenantQuotaState> _states;
+        private readonly object _inFlightAcceptedSync = new object();
+        private readonly Dictionary<(string TenantId, string FileKey), int> _inFlightAcceptedKeys =
+            new Dictionary<(string TenantId, string FileKey), int>();
+        private Func<string, CancellationToken, Task>? _quotaAdmissionGuard;
 
         internal DirectoryQuotaRepository? BuiltInRepository { get; }
 
+        internal void SetQuotaAdmissionGuard(Func<string, CancellationToken, Task>? guard)
+        {
+            Volatile.Write(ref _quotaAdmissionGuard, guard);
+        }
+
         internal string ReservationOwner { get; } = Guid.NewGuid().ToString("N");
+
+        internal void BeginAcceptedProjectionInFlight(string tenantId, string fileKey)
+        {
+            if (string.IsNullOrEmpty(tenantId) || string.IsNullOrEmpty(fileKey))
+                return;
+
+            lock (_inFlightAcceptedSync)
+            {
+                var key = (tenantId, fileKey);
+                _inFlightAcceptedKeys.TryGetValue(key, out var count);
+                _inFlightAcceptedKeys[key] = count + 1;
+            }
+        }
+
+        internal void EndAcceptedProjectionInFlight(string tenantId, string fileKey)
+        {
+            if (string.IsNullOrEmpty(tenantId) || string.IsNullOrEmpty(fileKey))
+                return;
+
+            lock (_inFlightAcceptedSync)
+            {
+                var key = (tenantId, fileKey);
+                if (!_inFlightAcceptedKeys.TryGetValue(key, out var count))
+                    return;
+
+                if (count <= 1)
+                    _inFlightAcceptedKeys.Remove(key);
+                else
+                    _inFlightAcceptedKeys[key] = count - 1;
+            }
+        }
+
+        internal bool IsAcceptedProjectionInFlight(string tenantId, string fileKey)
+        {
+            if (string.IsNullOrEmpty(tenantId) || string.IsNullOrEmpty(fileKey))
+                return false;
+
+            lock (_inFlightAcceptedSync)
+            {
+                var key = (tenantId, fileKey);
+                return _inFlightAcceptedKeys.TryGetValue(key, out var count) && count > 0;
+            }
+        }
 
         internal bool HasReservations(string tenantId)
         {
@@ -74,6 +127,10 @@ namespace Locus.Storage
         public async Task<bool> CanAddFileAsync(string tenantId, CancellationToken ct = default)
         {
             ValidateTenantId(tenantId);
+            ct.ThrowIfCancellationRequested();
+            var admissionGuard = Volatile.Read(ref _quotaAdmissionGuard);
+            if (admissionGuard != null)
+                await admissionGuard(tenantId, ct).ConfigureAwait(false);
 
             var state = await EnterStateAsync(tenantId, ct).ConfigureAwait(false);
             try
@@ -94,6 +151,10 @@ namespace Locus.Storage
         public async Task IncrementFileCountAsync(string tenantId, CancellationToken ct = default)
         {
             ValidateTenantId(tenantId);
+            ct.ThrowIfCancellationRequested();
+            var admissionGuard = Volatile.Read(ref _quotaAdmissionGuard);
+            if (admissionGuard != null)
+                await admissionGuard(tenantId, ct).ConfigureAwait(false);
 
             var state = await EnterStateAsync(tenantId, ct).ConfigureAwait(false);
             try
@@ -142,8 +203,9 @@ namespace Locus.Storage
                     return;
                 }
 
+                var snapshot = new QuotaMutationSnapshot(state);
                 state.ProjectedCount--;
-                await PersistProjectedCountAsync(tenantId, state.ProjectedCount, ct).ConfigureAwait(false);
+                await PersistProjectedCountAsync(tenantId, state, snapshot, ct).ConfigureAwait(false);
                 _logger.LogDebug(
                     "Decremented projected tenant quota for {TenantId}: projected={ProjectedCount}, reservations={ReservationCount}",
                     tenantId,
@@ -261,22 +323,26 @@ namespace Locus.Storage
         }
 
         /// <inheritdoc/>
-        public async Task<bool> ApplyAcceptedProjectionAsync(string tenantId, CancellationToken ct = default)
+        public Task<bool> ApplyAcceptedProjectionAsync(string tenantId, CancellationToken ct = default)
+            => ApplyAcceptedProjectionAsync(tenantId, consumeReservation: true, ct);
+
+        internal async Task<bool> ApplyAcceptedProjectionAsync(string tenantId, bool consumeReservation, CancellationToken ct = default)
         {
             ValidateTenantId(tenantId);
 
             var state = await EnterStateAsync(tenantId, ct).ConfigureAwait(false);
             try
             {
+                var snapshot = new QuotaMutationSnapshot(state);
                 var consumedReservation = false;
-                if (state.ReservationCount > 0)
+                if (consumeReservation && state.ReservationCount > 0)
                 {
                     state.ReservationCount--;
                     consumedReservation = true;
                 }
 
                 state.ProjectedCount++;
-                await PersistProjectedCountAsync(tenantId, state.ProjectedCount, ct).ConfigureAwait(false);
+                await PersistProjectedCountAsync(tenantId, state, snapshot, ct).ConfigureAwait(false);
 
                 _logger.LogDebug(
                     "Applied Accepted tenant projection for {TenantId}: projected={ProjectedCount}, reservations={ReservationCount}, consumedReservation={ConsumedReservation}",
@@ -301,10 +367,11 @@ namespace Locus.Storage
             var state = await EnterStateAsync(tenantId, ct).ConfigureAwait(false);
             try
             {
+                var snapshot = new QuotaMutationSnapshot(state);
                 if (state.ProjectedCount > 0)
                 {
                     state.ProjectedCount--;
-                    await PersistProjectedCountAsync(tenantId, state.ProjectedCount, ct).ConfigureAwait(false);
+                    await PersistProjectedCountAsync(tenantId, state, snapshot, ct).ConfigureAwait(false);
                 }
 
                 if (restoreReservation)
@@ -337,8 +404,9 @@ namespace Locus.Storage
                     return;
                 }
 
+                var snapshot = new QuotaMutationSnapshot(state);
                 state.ProjectedCount--;
-                await PersistProjectedCountAsync(tenantId, state.ProjectedCount, ct).ConfigureAwait(false);
+                await PersistProjectedCountAsync(tenantId, state, snapshot, ct).ConfigureAwait(false);
                 _logger.LogDebug(
                     "Applied DeleteSucceeded tenant projection for {TenantId}: projected={ProjectedCount}, reservations={ReservationCount}",
                     tenantId,
@@ -359,8 +427,9 @@ namespace Locus.Storage
             var state = await EnterStateAsync(tenantId, ct).ConfigureAwait(false);
             try
             {
+                var snapshot = new QuotaMutationSnapshot(state);
                 state.ProjectedCount++;
-                await PersistProjectedCountAsync(tenantId, state.ProjectedCount, ct).ConfigureAwait(false);
+                await PersistProjectedCountAsync(tenantId, state, snapshot, ct).ConfigureAwait(false);
                 _logger.LogDebug(
                     "Rolled back DeleteSucceeded tenant projection for {TenantId}: projected={ProjectedCount}, reservations={ReservationCount}",
                     tenantId,
@@ -384,8 +453,9 @@ namespace Locus.Storage
             var state = await EnterStateAsync(tenantId, ct).ConfigureAwait(false);
             try
             {
+                var snapshot = new QuotaMutationSnapshot(state);
                 state.ProjectedCount = count;
-                await PersistProjectedCountAsync(tenantId, state.ProjectedCount, ct).ConfigureAwait(false);
+                await PersistProjectedCountAsync(tenantId, state, snapshot, ct).ConfigureAwait(false);
                 _logger.LogDebug(
                     "Reconciled tenant quota for {TenantId}: projected={ProjectedCount}, reservations={ReservationCount}",
                     tenantId,
@@ -412,9 +482,21 @@ namespace Locus.Storage
             return globalLimit;
         }
 
-        private async Task PersistProjectedCountAsync(string tenantId, int projectedCount, CancellationToken ct)
+        private async Task PersistProjectedCountAsync(
+            string tenantId,
+            TenantQuotaState state,
+            QuotaMutationSnapshot snapshot,
+            CancellationToken ct)
         {
-            await _quotaStore.SetProjectedCountAsync(tenantId, tenantId, projectedCount, ct).ConfigureAwait(false);
+            try
+            {
+                await _quotaStore.SetProjectedCountAsync(tenantId, tenantId, state.ProjectedCount, ct).ConfigureAwait(false);
+            }
+            catch
+            {
+                snapshot.Restore(state);
+                throw;
+            }
         }
 
         private async Task<TenantQuotaState> EnterStateAsync(string tenantId, CancellationToken ct)
@@ -456,6 +538,26 @@ namespace Locus.Storage
         {
             if (string.IsNullOrWhiteSpace(tenantId))
                 throw new ArgumentException("TenantId cannot be empty", nameof(tenantId));
+        }
+
+        private readonly struct QuotaMutationSnapshot
+        {
+            public QuotaMutationSnapshot(TenantQuotaState state)
+            {
+                ProjectedCount = state.ProjectedCount;
+                ReservationCount = state.ReservationCount;
+            }
+
+            private int ProjectedCount { get; }
+
+            private int ReservationCount { get; }
+
+            public void Restore(TenantQuotaState state)
+            {
+                state.ProjectedCount = ProjectedCount;
+                state.ReservationCount = ReservationCount;
+                state.Initialized = false;
+            }
         }
 
         private sealed class TenantQuotaState

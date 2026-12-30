@@ -1,153 +1,258 @@
-# Locus 海量文件存储优化章程
+# Locus Large-Scale File Storage Optimization Charter
 
-> 状态为提案，尚未实现，仅用于工程讨论。
+> Status. Release v2.3.0 is limited to the tested paths recorded in Stage F. Stage 0 measurement and failure baseline is implemented. Stage 1 reliability paths are implemented for built-in paths under the single-writer boundary. Stages 2, 3, and 4 are reviewed candidates that remain experimental and disabled by default because promotion gates were not met. The 24-run load-conditioned followup tested Stage 2 and Stage 4 only and did not test Stage 3. It did not establish a stable pass for any tested path. Stage Q is implemented and passed 3 rounds at 1M directories on Windows and openEuler. Stage F passed Windows and openEuler coverage through 1M. Windows 10M sharded real zero-byte files passed with 10,000,000 files created, 10,000,000 unique names verified, all deleted, and zero remaining. A separate small replay and crash suite passed. Windows 10M flat was stopped to limit disk IO and has no result, so do not claim all cases were cleaned up. Linux 10M preflight was refused, including on openEuler. No further large runs are scheduled or needed for the default path.
+>
+> Scope limits and known limitations. Stage 1 assumes a single writer and guarantees eventual consistency with deferred in-flight owner processing, generations, and pending admission. It provides no multi-database atomicity or downgrade guarantees. In-place downgrade is forbidden. Stop writes, drain or reconcile pending, and restore a compatible backup or replay. Stage breakdown records index time only for private-rebuild runs. Implicit checkpoint bytes are observed within commit and are not separately timed. Write amplification uses traced file-syscall write bytes including hidden TEMP and WAL over a logical denominator, not hardware I/O. File peak sampling remains limited. Offline bulk physical runs and repeated large runs are opt-in and can cause significant disk wear from sustained file creation and deletion. Run them only with explicit intent, verified disk and inode headroom, and a cleanup plan. No figure is an SLA.
 
-## 范围与角色
+## Scope and Roles
 
-- Codex 负责设计、验证与独立审查；dsh（zhc-opencode/deepseek-v4.1-flash high）负责实现。
-- 范围限定在元数据投影、配额、快照与重建链路。代码保持 C# .NET Standard 2.0 至 net10 可构建，启用 nullable。
-- 每个阶段合并前由 Codex 复核，测量结果不能替代正确性。本路线图不承诺时间点。
+- Codex owns design, verification, and independent review. dsh (zhc-opencode/deepseek-v4.1-flash high) implements.
+- Scope is limited to metadata projection, quota, snapshot, and rebuild paths. Code must build with C# from .NET Standard 2.0 through net10 with nullable enabled.
+- Codex reviews each stage before merge. Measurements do not replace correctness. This roadmap makes no time commitments.
 
-## 样本观测（非目标值）
+## Sample Observations (Not Target Values)
 
-| 来源 | 观测 | 含义 |
+| Source | Observation | Implication |
 |---|---|---|
-| Windows | 两轮 10M 冷数据加 100 热数据。快照生成 92.84/197.94s，删除一条后差量恢复 4.92/6.17s，空库重建 251.76/390.57s。峰值进程约 93MiB，快照生成 4.82GB，journal 为空，路径为合成路径。 | 快照生成与空库重建成本高，且两轮差异明显。 |
-| openEuler | 1M 加 100 热数据，删除一条后差量恢复 1.60s，空库重建 35.48s。 | 单机样本，只作对照。 |
-| Windows | 独立 1M 不同目录均 count=1，tenant 1M 对账为 5.03s/4.60s。 | 没有覆盖缓存频繁换入换出，不能当作缓存抖动证据。 |
+| Windows | Two runs with 10M cold data plus 100 hot records. Snapshot generation 92.84/197.94s, differential recovery after one delete 4.92/6.17s, empty-database rebuild 251.76/390.57s. Peak process memory is about 93MiB. Snapshot generation reaches 4.82GB, the journal is empty, and paths are synthetic. | Snapshot generation and empty-database rebuild are expensive, and the two runs differ markedly. |
+| openEuler | 1M plus 100 hot records. Differential recovery after one delete 1.60s. Empty-database rebuild 35.48s. | Single-machine sample for comparison only. |
+| Windows | Independent 1M distinct directories all have count=1. Tenant 1M reconciliation takes 5.03s/4.60s. | Does not cover frequent cache thrashing and is not evidence of cache churn. |
 
-表中数据是环境样本观测，不是目标值或 SLA；目标值在各阶段以提议值单列，须经评审。上述硬件与负载不同，不能据此设定 SLA。必须先固定环境，再比较优化结果。
+The table contains environment sample observations, not target values or SLAs. Target values are listed separately as proposed values for each stage and require review. Hardware and workloads differ, so no SLA can be set from these figures. Fix the environment first, then compare optimization results.
 
-核心不变量是不丢失、无重复效应（允许重试）。提交前保持旧状态；提交后保留 pending，且 pending 仅在配额与游标应用完成前存在，完成后按完成标识清除；重复重启必须收敛且不留下过期标记。默认语义为最终一致，不为速度修改持久化默认值或跳过校验。
+The core invariant is no loss and no duplicate effects (retries allowed). Keep the old state before commit. After commit, keep pending. Pending exists only until quota and cursor application complete, then the completion marker clears it. Repeated restarts must converge without stale markers. The default semantics are eventual consistency. Do not change persistence defaults or skip validation for speed.
 
-## 阶段与依赖
+## Reviewed Evidence
 
-| 阶段 | 主题 | 依赖 |
+Evidence uses the offline synthetic seed of 100,000 cold plus 100 hot records (100,100 logical rows). Unless noted, results are medians [min,max] over three runs per arm. The initial four arms all used `--restart-projection` with `--projection-roundtrip`. Arm A added no further options. Arm B added `--durable-tracking --private-rebuild --projection-write-latency`. Arm R added `--snapshot-blocks raw`. Arm D added `--snapshot-blocks deflate`. The separate private-rebuild-only fresh and strace write-amplification pairs did not use `--restart-projection`. Figures are review evidence, not targets or an SLA.
+
+Cross-target verification. The Windows Release build completed with 0 warnings and 0 errors. Windows and openEuler each passed 3090 tests across 12 test suites (4 test projects across net8.0, net9.0, net10.0) with 0 errors, 0 failed, 0 skipped, and 0 not run. openEuler ran the uploaded assemblies. On openEuler, 3 quota-scale rounds at 1M directories passed with 1,000,002 rows, the five projection crash markers passed with two fresh recovery child processes each, and 10k physical-scale flat and sharded runs passed with replay and permission/disk-full/cancellation faults.
+
+### Stage 0
+
+| Baseline arm A metric | Median [min,max] |
+|---|---|
+| Source snapshot | 2069.161 [1996.145, 2082.404] ms |
+| Source restart | 185.606 [167.116, 205.476] ms |
+| Source rebuild | 2236.969 [2223.950, 2514.410] ms |
+| Fresh rebuild | 2565.381 [2561.404, 2581.800] ms |
+| Source CPU / fresh CPU | 2835.281 [2823.302, 3103.926] / 2431.431 [2412.060, 2449.235] ms |
+| Peak working set (RSS) | 109.17 [108.79, 109.37] MiB |
+| Fresh TEMP bytes | 18,956,288 [18,956,288, 18,956,288] |
+
+The same seed reproduced on every run: all four initial arms exited 0, the seed checksum matched after every run, and all four initial arms shared logical SHA-256 `F717FB1E4A7F499397E7DB666F9DE1B95340B77A7C65A80E82C6BFE5CC059936`, logical rows 100100, tenant/directory quota counts 60100, hot 100, cold 100000, and completed 20000. Index time is available only for private-rebuild arm B runs (533.196 [524.422, 535.070] ms, index validation 668.714 [658.701, 671.214] ms) and is unavailable for A. Implicit checkpoint bytes are observed within commit, not separately timed. Earlier synchronous metadata-only p95 was 0.137 [0.134, 0.141] ms for A and 0.150 [0.145, 0.161] ms for B, a +6.170% median of three per-run summary p95 values (range 5.900% to 20.210%). Windows validation confirmed snapshot, cold-file removal/restore, rebuild, fresh rebuild, and repeated queries, keeping 100000 cold rows in SQLite and 100 hot cache entries.
+
+| Traced fresh rebuild bytes | No private rebuild | Private rebuild | Change |
+|---|---:|---:|---:|
+| File-syscall write bytes | 140,680,348 | 111,207,536 | -20.95% |
+| Ratio vs 14,073,436 logical bytes | 9.996 | 7.902 | -20.95% |
+| DB / WAL | 60,317,696 / 61,359,936 | 51,802,112 / 52,175,776 | -14.12% / -14.97% |
+| SQLite TEMP | 18,976,768 | 7,203,700 | -62.04% |
+| Quota / cursor / other / journal | 25,260 / 164 / 524 / 0 | 25,260 / 164 / 524 / 0 | 0 |
+| TEMP per-file high-water sum | 18,956,288 (1 file) | 6,601,000 (1 file) | -65.18% |
+
+Strace counts file-syscall write bytes including hidden TEMP and WAL. The denominator is logical encoded bytes and is not hardware I/O. The TEMP high-water is a per-file sum, not a simultaneous disk peak. Marker-point regular-file peaks exclude SQLite TEMP and `-shm`. WAL implicit-checkpoint proxy bytes were 60,313,600 (no private rebuild) and 51,798,016 (private rebuild) within commit, not separately timed.
+
+### Stage 1
+
+Built-in single-writer eventual consistency uses deferred in-flight owner processing, generations, and pending admission. No multi-database atomicity or downgrade guarantees are provided. Windows crash checks passed five markers (before-commit, after-commit, after-quota, after-cursor, after-ack) with two fresh recovery child processes each. Non-empty journal, hard-kill/replay, and injected-failure checks are separate small-scale evidence, not bulk runs. On openEuler, a real permission denial rerun exited 2 with an explicit UnauthorizedAccessException and left the target root absent with the root-owned 0555 parent unchanged. A real ENOSPC rerun in a private process-only 1 MiB tmpfs mount namespace exited 2 with SQLite Error 13 `database or disk is full`, created a partial 40960-byte metadata database, left the canary file unchanged, and left no residual mount in the host namespace. The existing seed checksum matched after both reruns.
+
+### Stage 2
+
+Separate fresh-only isolated pair did not use `--restart-projection`. The labels here are descriptive and are not the initial four-arm labels. Three alternating runs per group:
+
+| Fresh-only metric | No private rebuild | Private rebuild |
 |---|---|---|
-| 0 | 测量与故障基线 | 起点 |
-| 1 | 可靠性与恢复 | 阶段 0 |
-| 2 | 低风险全量重建 | 阶段 1 |
-| 3 | 快照格式决策 | 阶段 2 |
-| 4 | 重启增量 | 阶段 3 |
-| Q | 分页与缓存上限 | 阶段 1，与阶段 2 至 4 并行 |
-| F | 文件系统规模验证 | 阶段 0 后并行准备，全部阶段完成后作最终门槛 |
+| Elapsed | 3246.203 [3144.112, 3264.228] ms | 3591.880 [3567.212, 3697.336] ms |
+| CPU | 3595.472 [3520.402, 3619.797] ms | 4012.385 [3971.946, 4123.649] ms |
+| Validation | 929.651 [907.836, 929.807] ms | 925.710 [917.864, 951.662] ms |
+| Index / index validation | unavailable | 533.196 [524.422, 535.070] / 668.714 [658.701, 671.214] ms |
+| Peak working set | 113.40 [112.69, 113.41] MiB | 142.04 [139.47, 142.71] MiB |
 
-### 阶段 0 测量与故障基线
+The private-rebuild arm requests a 32 MiB private index cache hint versus the 4 MiB default. The paired strace write-bytes ratio changed by -20.95%, but the fresh-only median rebuild is 10.65% slower. Promotion declined. The default is retained. No shadow database was added. This path remains experimental and disabled by default under the single-writer boundary.
 
-**交付物**
+### Stage 3
 
-1. 扩展 `metadata-cold-start-memory --projection-roundtrip`，拆分并记录 parse、stage、diff、publish 与 index、checkpoint、quota、validation 各阶段。
-2. 在相同硬件、代码版本和同一份数据上做 3 组以上独立配对，baseline 与 candidate 成对使用同一份数据，报告中位数与范围，同时记录 CPU、峰值内存和写路径 p95。
-3. 加入完整逻辑校验：流式归一化后的有序 key 与字段、按 tenant 与 dir 的计数、cursor lag、空库与非空库重放。
-4. 写放大定义为所有文件级写入字节（含 TEMP、WAL 与 checkpoint）之和除以恢复的未压缩逻辑字节数，区别于同时峰值磁盘占用；同时记录 db、TEMP、WAL 与 snapshot 的峰值磁盘占用。
-5. 增加故障注入点，覆盖提交前、元数据写入后、配额写入后、游标写入后、确认前。用真实子进程停止，执行两次重启，验证恢复收敛、无残留 pending 且无重复效应（允许重试）。
-6. 第一批改动只增加测量和参考校验，不改变行为。
-7. 保留 100k 合成路径的复现命令，不传 `--root`。
+| Metric | A | R (raw) | D (deflate) |
+|---|---|---|---|
+| Source snapshot | 2069.161 [1996.145, 2082.404] ms | 2901.660 [2892.084, 2911.460] ms | 2795.073 [2773.988, 2812.406] ms |
+| Source restart | 185.606 [167.116, 205.476] ms | 181.112 [180.199, 191.623] ms | 179.393 [176.235, 187.194] ms |
+| Source rebuild | 2236.969 [2223.950, 2514.410] ms | 2253.379 [2199.663, 2345.729] ms | 2254.629 [2221.491, 2257.768] ms |
+| Fresh rebuild | 2565.381 [2561.404, 2581.800] ms | 2647.880 [2624.217, 2723.690] ms | 2700.805 [2566.415, 2717.494] ms |
+| Source CPU / fresh CPU | 2835.281 [2823.302, 3103.926] / 2431.431 [2412.060, 2449.235] ms | 2822.714 [2787.417, 2921.696] / 2491.491 [2454.073, 2560.636] ms | 2841.783 [2815.669, 2855.985] / 2530.116 [2434.782, 2553.976] ms |
+| Peak working set | 109.17 MiB | 114.70 MiB | 116.27 MiB |
+| v2 sidecar bytes | none | 48,360,026 | 1,357,033 |
+
+Shadow overhead raises snapshot latency by +40.23% for R and +35.08% for D versus A. D's sidecar is 97.19% smaller than R's. The shadow path is canonical JSON only, validates the sidecar only on creation, suppresses journal compaction, and has no v2 authoritative recovery or rollback chain. Promotion declined. The default JSON format is retained. This path remains experimental and disabled by default under the single-writer boundary.
+
+### Stage 4
+
+| Metric | A | B | Delta |
+|---|---:|---:|---:|
+| Source snapshot | 2069.161 ms | 2918.551 ms | +41.05% |
+| Source restart | 185.606 ms | 169.265 ms | -8.80% |
+| Source rebuild | 2236.969 ms | 1594.381 ms | -28.73% |
+| Source CPU | 2835.281 ms | 1854.355 ms | -34.60% |
+| Synchronous metadata-only p95 | 0.137 ms | 0.150 ms | +6.170% median of 3 run summaries [5.900, 20.210] |
+
+Stage 4 measured one changed key with durable tracking enabled. The durable watch supports up to 4096 keys or about 8 MiB of text before invalidation and fallback to the full validated rebuild. Accepting the baseline performs the whole database witness scan, with no shortcut. Restart, rebuild, and source CPU benefits exist, but the paired p95 regression exceeds the 5% gate. Not enabled. This path remains experimental and disabled by default under the single-writer boundary. B also ran write-latency probes and private rebuild, so overall process wall time is not compared with A here.
+
+### LOAD-CONDITIONED RETEST
+
+Protocol. The retest reused the synthetic seed with 100,100 logical rows (100,000 cold and 100 hot). All runs used `--reuse-seeded --projection-roundtrip` and a non-root user. Descriptive names replace the initial A/B/R/D labels. Roundtrip baseline had no maintenance flag. Private rebuild used `--private-rebuild`. Restart baseline used `--restart-projection`. Restart durable used `--restart-projection --durable-tracking --projection-write-latency`. Four warm-ups were excluded. Six balanced blocks ran sequentially on one worker in orders roundtrip-private-restart-durable, durable-restart-private-roundtrip, private-roundtrip-durable-restart, restart-durable-roundtrip-private, then the first two orders repeated (24 measured runs). Stage 3 was not tested in this followup.
+
+Load gate. Before each run, a 2-second idle sample required CPU busy <=20% and disk busy <=30%, waiting up to 30 seconds otherwise. Two runs used one 2-second wait for disk busy. Initial pre-run samples were CPU 10.96-19.41% and disk 7.19-39.12%. Final pre-run samples were CPU 10.57-19.41% and disk 7.19-24.23%. During measured runs, CPU busy was 39.76-45.03%, iowait 3.12-5.41%, steal 0.00%, disk busy 15.12-23.34%, and estimated background CPU 12.40-17.01%. No run was flagged for interference (0/24). The host was not dedicated or exclusive, and these results do not attribute differences to a single factor.
+
+Integrity. All 28 runs (4 warm-ups and 24 measured) exited 0 with both PASS lines. All runs shared logical hash `F717FB1E4A7F499397E7DB666F9DE1B95340B77A7C65A80E82C6BFE5CC059936` and logical rows 100100. The seed checksum matched before and after every run and at the final check. SourceObservedStageRows was 1 for roundtrip baseline, private rebuild, and restart durable, and 100100 for restart baseline. Durable tracking was enabled in 6/6 restart durable runs and disabled in 6/6 restart baseline runs. Minimum free disk during measured runs was about 2.81 GiB and no ENOSPC occurred.
+
+| Measurement | First arm median [min,max] | Second arm median [min,max] | Median paired change |
+|---|---:|---:|---:|
+| Fresh rebuild | Private rebuild 3721.18 [3593.86, 3893.08] ms | Roundtrip baseline 3344.92 [3181.52, 3404.55] ms | +12.11% (blocks +8.57% to +14.98%) |
+| Restart source rebuild | Restart durable 1601.93 [1568.33, 1664.10] ms | Restart baseline 2306.50 [2283.96, 2383.16] ms | -30.54% (blocks -34.19% to -28.12%) |
+| Source restart | Restart durable 165.63 [140.74, 194.46] ms | Restart baseline 174.02 [136.10, 190.41] ms | -10.15% (blocks -16.25% to +33.73%) |
+
+Full-run process wall time is not compared between restart durable and restart baseline because restart durable also runs write-latency probes.
+
+Write-latency statistic. Each of the six restart durable runs contained three synchronous metadata-only probe pairs, 18 nested pairs total. Median paired p95 change was +2.55%, 6/18 pairs exceeded +5%, and paired changes ranged -23.35% to +20.53%. Raw p95 was 0.131-0.171 ms (median 0.154) for the in-memory TEMP baseline and 0.121-0.184 ms (median 0.162) for the durable-only baseline. This is a different statistic from the earlier +6.17% median of three per-run summary p95 values (range 5.90% to 20.21%). The two numbers must not be compared as the same measure.
+
+Outcome. The retest did not establish a stable pass and no disabled path is promoted. Stage 3 was not tested in this followup. Stages 2, 3, and 4 remain experimental and disabled by default with no promotion gate met. These paths assume the single-writer boundary.
+
+### Stage Q
+
+Public reader and bounded caches. Windows 1M-directory quota-scale passed 3 rounds with 1,000,002 rows, bounded cache counts (manager states 4096, repository cache 3385-3971, repository atomic 1), elapsed 10.23 / 10.20 / 9.80 s, and no drift. openEuler passed 3 rounds with 1,000,002 rows, manager states 4096, repository cache 3844 / 3385 / 3818, repository atomic 1, elapsed 8.30 / 8.14 / 8.08 s, and no drift.
+
+### Stage F
+
+Windows and openEuler passed the 10k, 100k, and 1M matrix in both flat and sharded layouts. On Windows, 10M sharded real zero-byte files passed with 10,000,000 files created, 10,000,000 unique names verified, all deleted, and zero remaining. A separate small replay and crash suite passed. Windows 10M flat was stopped to limit disk IO and has no result, so do not claim all cases were cleaned up. Linux 10M preflight was refused, including on openEuler. No further large runs are scheduled or needed for the default path. Windows bulk results are correctness evidence only, not clean performance evidence. Failure checks remain separate small-scale evidence and do not substitute for bulk scale results. Offline bulk physical runs and repeated large runs are opt-in and can cause significant disk wear. Run them only with explicit intent and verified disk, inode, and cleanup headroom.
+
+## Stages and Dependencies
+
+| Stage | Topic | Dependencies |
+|---|---|---|
+| 0 | Measurement and failure baseline | Starting point |
+| 1 | Reliability and recovery | Stage 0 |
+| 2 | Low-risk full rebuild | Stage 1 |
+| 3 | Snapshot format decision | Stage 2 |
+| 4 | Restart incremental | Stage 3 |
+| Q | Pagination and cache bounds | Stage 1, in parallel with Stages 2 through 4 |
+| F | File-system scale validation | Parallel preparation after Stage 0, final gate after all stages complete |
+
+### Stage 0 Measurement and Failure Baseline
+
+**Deliverables**
+
+1. Extend `metadata-cold-start-memory --projection-roundtrip` to split and record parse, stage, diff, publish, index, checkpoint, quota, and validation phases.
+2. Run at least 3 independent paired runs on identical hardware, the same code version, and the same data set. Baseline and candidate use the same data set in each pair. Report median and range, and also record CPU, peak memory, and write-path p95.
+3. Add full logical validation covering ordered keys and fields after streaming normalization, counts by tenant and dir, cursor lag, and replay on empty and non-empty databases.
+4. Define write amplification as the sum of all file-level write bytes (including TEMP, WAL, and checkpoint) divided by recovered uncompressed logical bytes, distinct from simultaneous peak disk usage. Also record peak disk usage for db, TEMP, WAL, and snapshot.
+5. Add fault injection points covering before commit, after metadata write, after quota write, after cursor write, and before acknowledgment. Stop real child processes, perform two restarts, and verify recovery convergence, no residual pending, and no duplicate effects (retries allowed).
+6. The first batch of changes only adds measurement and reference validation, with no behavior changes.
+7. Preserve the reproduction command for the 100k synthetic path without passing `--root`.
 
 ```powershell
 dotnet run -c Release --project tests/Locus.Benchmarks -- metadata-cold-start-memory --cold 100000 --hot 100 --projection-roundtrip
 ```
 
-**验收门槛** 同环境可重复跑通；baseline 与 candidate 使用同一份数据成对测量。故障矩阵不丢失、无重复效应（允许重试）。提交前恢复旧状态；提交后 pending 仅在配额与游标应用完成前保留，并按完成标识清除；重复重启收敛且无残留 pending。阶段 0 记录可复现失败，所需修复必须在阶段 1 完成并通过验证后，才允许启用任何性能路径。缺省临时路径可生成并清理。目标数字均为提议值，结果只作基线，不据此承诺 SLA。
+**Acceptance Gates** The same environment reproduces the runs. Baseline and candidate are measured in pairs on the same data set. The failure matrix shows no loss and no duplicate effects (retries allowed). Before commit, restore the old state. After commit, pending remains only until quota and cursor application complete and is cleared by the completion marker. Repeated restarts converge without residual pending. Stage 0 records reproducible failures. Any required fix must be completed and verified in Stage 1 before any performance path is enabled. The default temporary path can generate and clean up. Target numbers are proposed values. Results are baseline evidence only and do not establish an SLA.
 
-**失败与回滚** 只修测量脚本和参考校验。若引入产品行为变化，回退该改动，不合并。
+**Failure and Rollback** Fix measurement scripts and reference validation only. If product behavior changes are introduced, revert that change and do not merge.
 
-### 阶段 1 可靠性与恢复
+### Stage 1 Reliability and Recovery
 
-**交付物**
+**Deliverables**
 
-1. 保留已有的完成标识与 pending 语义；加固 `projection_pending`，加入幂等完成标识、单调 generation，拒绝过期游标，防止重复完成和旧游标推进。pending 仅在配额与游标均应用完成前保留，完成后按完成标识清除；重复重启必须收敛且不留下过期标记，不重复施加效应（允许重试）。
-2. 启动恢复必须在对外可见的配额执行与压缩之前完成；按 tenant 对未解决的 pending 设闸门，不阻塞无关 tenant。
-3. 配额预留归所有者，只有所有者能创建、释放或确认，其他路径不得代为完成；瞬态预留仅对同一所有者有效。
-4. 保持默认最终一致。若业务要求严格原子，必须单独决策，把权威元数据、配额和游标放入同一个 SQLite 事务，覆盖所有写入路径。JSON 游标和 `quotas.db` 仅作派生数据，须包含迁移与对账、降级闸门，不能声称 WAL 下 ATTACH 多库事务原子。
-5. 不为提升速度改变持久化默认值。配额库在 JournalMode=OFF 时使用 SQLite 的 DELETE 日志模式保障事务回滚，其他连接不据此推断断电安全。
+1. Preserve existing completion marker and pending semantics. Harden `projection_pending` with idempotent completion markers and a monotonic generation. Reject stale cursors and prevent duplicate completion and stale cursor advancement. Keep pending only until both quota and cursor are applied, then clear it by completion marker. Repeated restarts must converge, leave no stale markers, and not reapply effects (retries allowed).
+2. Startup recovery must complete before externally visible quota enforcement and compaction. Gate unresolved pending per tenant without blocking unrelated tenants.
+3. Quota reservations belong to their owner. Only the owner can create, release, or confirm them, and other paths must not complete them on the owner's behalf. Transient reservations are valid only for the same owner.
+4. Keep eventual consistency as the default. If the business requires strict atomicity, make a separate decision to put authoritative metadata, quota, and cursor in the same SQLite transaction covering all write paths. JSON cursors and `quotas.db` are derived data only and must include migration and reconciliation as well as a downgrade gate. Do not claim that multi-database ATTACH transactions under WAL are atomic.
+5. Do not change persistence defaults for speed. When JournalMode=OFF, the quota database uses SQLite DELETE journal mode to ensure transaction rollback. Other connections must not infer power-loss safety from this.
 
-**验收门槛** 幂等、并发写入、故障重启、旧游标和所有者隔离测试通过。不丢失、无重复效应（允许重试），提交前保持旧状态；提交后 pending 仅在配额与游标应用完成前保留并按完成标识清除，重复重启收敛且无残留 pending。按 tenant 对未解决 pending 设闸门，不阻塞无关 tenant。不承诺当前磁盘格式永远不变，旧快照保持可读；格式变化须显式决策并保留迁移与回读。阶段 0 记录的可复现失败必须在阶段 1 完成修复并通过验证，之后才允许启用性能路径。
+**Acceptance Gates** Idempotency, concurrent write, fault restart, stale cursor, and owner isolation tests pass. There is no loss and no duplicate effects (retries allowed). Keep the old state before commit. After commit, pending remains only until quota and cursor application complete and is cleared by the completion marker. Repeated restarts converge without residual pending. Gate unresolved pending per tenant without blocking unrelated tenants. Do not promise that the current on-disk format will never change, and keep old snapshots readable. Format changes require an explicit decision and retained migration and read-back. Reproducible failures recorded in Stage 0 must be fixed and verified in Stage 1 before any performance path is enabled.
 
-**失败与回滚** 回滚时先停止写入者，再 drain/reconcile pending；pending 未清空或未对账完成前禁止降级到旧版本。发现旧写入者仍在运行则禁止切回旧版本。
+**Failure and Rollback** When rolling back, stop writers first, then drain or reconcile pending. Do not downgrade to an older version until pending is empty or reconciliation is complete. If old writers are still running, do not switch back to an older version.
 
-### 阶段 2 低风险全量重建
+### Stage 2 Low-Risk Full Rebuild
 
-**交付物**
+**Deliverables**
 
-1. 先剖析空目标重建路径。`_insertAll` 已跳过 diff，但仍经过 TEMP 与主库插入，确认时间与写入主要落在哪一段。
-2. 复用现有 `FileUpsertCommand`，不新建写入命令；重点优化类型转换、序列化与参数绑定等，其他语义保持不变。
-3. 仅在私有新库试验延迟创建的非唯一二级索引，完成后运行包含索引的完整校验。
-4. 只有测到明确瓶颈才评估影子发布。影子库放在同一文件系统上的私有路径，完成包含附属文件的 WAL checkpoint，drain 写入并关闭旧文件句柄；切换前完成完整校验，新旧 generation 通过崩溃安全清单切换并附带 pending 交接，验证通过前保留旧 generation。新库产生更新写入后不得盲目切回旧库，回滚需要重放；验证失败且尚无更新写入时可切回当前 staging 并清理未完成的新文件。
+1. Profile the empty-target rebuild path first. `_insertAll` already skips diff, but still goes through TEMP and main database inserts. Confirm where time and writes are concentrated.
+2. Reuse the existing `FileUpsertCommand` without adding a new write command. Focus on type conversion, serialization, and parameter binding while keeping other semantics unchanged.
+3. Trial deferred creation of non-unique secondary indexes only in a private new database, then run full validation including indexes after completion.
+4. Evaluate shadow publishing only when a clear bottleneck is measured. Put the shadow database in a private path on the same file system. Complete a WAL checkpoint including sidecar files, drain writes, and close old file handles. Complete full validation before switching. Switch old and new generations through a crash-safe manifest with pending handoff, and retain the old generation until validation passes. If the new database receives newer writes, do not blindly switch back to the old database. Rollback requires replay. If validation fails before newer writes exist, switch back to the current staging and clean up incomplete new files.
 
-**验收门槛** 相对阶段 0 基线，空库重建中位数下降至少 25%、写放大下降至少 20%，TEMP 峰值不得变差，写路径 p95 回退不超过 5%；以上均为提议目标，须经评审。校验不得有捷径，索引也必须校验。达不到门槛就停在已验证选项，不强行推进。
+**Acceptance Gates** Relative to the Stage 0 baseline, the median empty-database rebuild time must decrease by at least 25%, write amplification must decrease by at least 20%, TEMP peak must not get worse, and write-path p95 regression must not exceed 5%. All of these are proposed targets and require review. Validation must not take shortcuts, and indexes must also be validated. If a threshold is not met, stop at the verified options and do not force progress.
 
-**失败与回滚** 常规优化单独回退。影子发布保留旧 generation，验证失败切回当前 staging 并清理未完成的新文件；新库已有更新写入时不得盲目切回旧库，回滚需重放。禁止用关闭校验或放宽持久化换取数字。
+**Failure and Rollback** Revert regular optimizations individually. Shadow publishing retains the old generation. If validation fails, switch back to the current staging and clean up incomplete new files. If the new database already has newer writes, do not blindly switch back to the old database. Rollback requires replay. Do not trade away validation or persistence guarantees for numbers.
 
-### 阶段 3 快照格式决策
+### Stage 3 Snapshot Format Decision
 
-**交付物**
+**Deliverables**
 
-1. 快照 v2 作为显式选择，支持新旧格式双读并保持旧 JSON 可读，同时在影子路径比较结果。
-2. 原型采用分块清单，包含 schema、tenant、generation、cursor、counts、lengths 和每块哈希。
-3. 解析和解压必须有边界，以原子方式最后发布清单。损坏必须拒绝，压缩与回滚都要保留 baseline 加 journal 的安全基线。
-4. Journal 压缩在回滚窗口内必须保留较旧的可用快照与完整重放后缀；只有范围完整时才允许回退到旧快照，否则走完整回退。
-5. 对比纯文本块与压缩块，只有端到端收益明确才启用。启用前默认格式不变，不做静默迁移。
-6. 严格完整性模式下仍保留整文件哈希。单靠清单不能消除全量扫描，也不能宣称读取成本必然下降。
+1. Provide snapshot v2 as an explicit option with dual reads for old and new formats and keep old JSON readable. Compare results in the shadow path at the same time.
+2. The prototype uses a chunked manifest containing schema, tenant, generation, cursor, counts, lengths, and a hash per chunk.
+3. Parsing and decompression must be bounded, and publish the manifest last as an atomic step. Reject corruption. Both compression and rollback must retain the baseline plus journal safety baseline.
+4. Journal compaction must retain older usable snapshots and the full replay suffix within the rollback window. Fall back to an older snapshot only when the range is complete. Otherwise use a full fallback.
+5. Compare plain text chunks with compressed chunks. Enable compression only when end-to-end benefit is clear. The default format remains unchanged before enablement, with no silent migration.
+6. Strict integrity mode still keeps whole-file hashes. A manifest alone cannot eliminate a full scan and must not claim that read cost will necessarily decrease.
 
-**验收门槛** 旧快照可读（包括旧 JSON），影子比较一致，截断、损坏、越界和原子发布中断测试通过。只有端到端时间、内存、磁盘和写放大均经评审接受，才允许显式启用 v2。默认关闭。
+**Acceptance Gates** Old snapshots remain readable, including old JSON. Shadow comparison matches. Truncation, corruption, out-of-bounds, and atomic publish interruption tests pass. v2 can be explicitly enabled only after end-to-end time, memory, disk, and write amplification are reviewed and accepted. Disabled by default.
 
-**失败与回滚** 失败时保持或切回旧 JSON 路径。保留 baseline 与 journal，清理未完成清单，禁止读取半发布文件。
+**Failure and Rollback** On failure, stay on or switch back to the old JSON path. Retain baseline and journal, clean up incomplete manifests, and do not read partially published files.
 
-### 阶段 4 重启增量
+### Stage 4 Restart Incremental
 
-**交付物**
+**Deliverables**
 
-1. 建立持久化的变更键跟踪，每个写入者在同一个元数据事务中记录原始镜像（UPDATE/DELETE 的变更前内容）或缺失墓碑（新插入键的 absent tombstone），使重启能按游标拼接增量。
-2. 设计上限和失效路径。遇到绕过跟踪的外部写入、缺口、generation 变化、溢出或校验未覆盖的变更，必须作废增量并回退完整路径。
-3. 当前触发器为每连接 4096 键和 8MiB，且仅连接内可见。持久增量不能建立在这个边界上，必须明确跨连接和重启后的可见性。
-4. 区分数据库差异比较与完整快照校验，两者不能混用结论。
-5. 部分校验若被提出，必须先明确可信且不可变的存储设计决策。默认模式仍拒绝同大小、同时间戳但内容损坏的文件。
-6. 为重启收益和写入开销增加测试，以阶段 0 基线判断是否值得启用。
+1. Add persistent change-key tracking. Each writer records the original image (pre-change content for UPDATE/DELETE) or an absent tombstone (for newly inserted keys) in the same metadata transaction so restarts can splice increments by cursor.
+2. Design limits and invalidation paths. On external writes that bypass tracking, gaps, generation changes, overflow, or changes not covered by validation, invalidate the increment and fall back to the full path.
+3. Current triggers hold 4096 keys and 8MiB per connection and are visible only within that connection. Persistent increments cannot build on this boundary and must define visibility across connections and restarts.
+4. Distinguish database diff comparison from full snapshot validation. Do not mix their conclusions.
+5. If partial validation is proposed, first define a trusted and immutable storage design decision. The default mode still rejects files with the same size and timestamp but corrupted content.
+6. Add tests for restart benefit and write overhead and use the Stage 0 baseline to judge whether enablement is worthwhile.
 
-**验收门槛** 增量拼接在重启、缺口、溢出和外部写入下都不漏键、无重复效应（允许重试），损坏文件仍被拒绝。示例提议门槛：重启单变更中位数快于完整回退路径，写入 p95 不劣于 +5%；校验未覆盖的变更一律回退完整路径。写入开销和重新加载收益必须成对报告并经评审，未达成就保持增量关闭。
+**Acceptance Gates** Increment splicing must not miss keys or produce duplicate effects (retries allowed) under restarts, gaps, overflow, and external writes. Corrupted files are still rejected. An example proposed gate is that median single-change restart is faster than the full fallback path and write p95 is no worse than +5%. Any change not covered by validation falls back to the full path. Report write overhead and reload benefit as a pair and review them. Keep increments disabled if gates are not met.
 
-**失败与回滚** 关闭增量路径，退回完整快照或全量重建。跟踪数据可保留或清理，但不能让半截增量参与校验。
+**Failure and Rollback** Disable the increment path and fall back to full snapshot or full rebuild. Tracking data may be retained or cleaned, but a partial increment must not participate in validation.
 
-### 阶段 Q 分页与缓存上限
+### Stage Q Pagination and Cache Bounds
 
-阶段 Q 在阶段 1 之后启动，与阶段 2 至 4 并行。
+Stage Q starts after Stage 1 and runs in parallel with Stages 2 through 4.
 
-**交付物**
+**Deliverables**
 
-1. 为配额目录行分页 API 提供稳定 keyset 游标，支持取消，并在同一快照视图中返回一致结果。保留 `GetAllAsync` 的显式物化语义，不偷偷改成流式。
-2. 为干净的 `DirectoryQuotaManager._states` 和仓储缓存设置上限。
-3. 不允许驱逐脏数据、预留中的条目、被固定的条目或等待者，防止同一键出现重复状态，并在压力下施加背压。
-4. 用 1M 个不同目录加热点键，执行 3 轮并发 flush 与 rebuild，验证有上限且无漂移。
+1. Provide a stable keyset cursor for the quota directory row pagination API, support cancellation, and return consistent results from the same snapshot view. Preserve the explicit materialization semantics of `GetAllAsync` and do not silently change it to streaming.
+2. Bound the caches for clean `DirectoryQuotaManager._states` entries and repository state.
+3. Do not evict dirty data, reserved entries, pinned entries, or waiters. Prevent duplicate state for the same key and apply backpressure under pressure.
+4. With 1M distinct directories plus hot keys, run 3 rounds of concurrent flush and rebuild to verify bounds and no drift.
 
-**验收门槛** 游标稳定，取消及时，结果一致，缓存有界。3 轮后计数无漂移，没有重复状态和丢失写入，`GetAllAsync` 行为不变。
+**Acceptance Gates** Cursors are stable, cancellation is timely, results are consistent, and caches are bounded. After 3 rounds, counts show no drift, with no duplicate state or lost writes. `GetAllAsync` behavior is unchanged.
 
-**失败与回滚** 回退到受限直读路径或关闭新增缓存层，保留旧的全量物化行为。不得以驱逐脏状态换取内存数字。
+**Failure and Rollback** Fall back to the bounded direct-read path or disable the added cache layer, preserving the old full materialization behavior. Do not trade evicting dirty state for memory numbers.
 
-### 阶段 F 文件系统规模验证
+### Stage F File-System Scale Validation
 
-阶段 F 在阶段 0 后并行准备，作为所有阶段完成后的最终门槛。
+Stage F prepares in parallel after Stage 0 and serves as the final gate after all stages complete.
 
-**交付物**
+**Deliverables**
 
-1. 准备实体文件规模测试，覆盖 10k、100k、1M 和 10M。10M 仅在容量和 inode 余量充足、隔离目录、哨兵文件和清理方案齐备时执行。
-2. 覆盖扁平与分片布局、扫描、删除、失败处理、非空 journal、中途中断、权限不足和磁盘耗尽隔离测试。
-3. 在 Windows 与 openEuler 上执行矩阵。Linux 侧在空间不足时不得宣称 10M 结果。
+1. Prepare physical-file scale tests covering 10k, 100k, 1M, and 10M. Run 10M only with explicit opt-in intent, when capacity and inode headroom are sufficient, directories are isolated, sentinel files exist, and a cleanup plan is ready. Offline bulk physical runs and repeated large runs can cause significant disk wear. No further large runs are scheduled or needed for the default path.
+2. Cover flat and sharded layouts, scanning, deletion, failure handling, non-empty journal, mid-run interruption, insufficient permissions, and disk exhaustion isolation tests.
+3. Run the matrix on Windows and openEuler. On Linux, do not claim 10M results when space is insufficient.
 
-**验收门槛** 全部规模测试可重复清理，故障后 journal 与元数据一致，权限和空间错误被隔离且不破坏已有数据。Codex 在每次合并前复核设计与独立审查意见，验证构建、net8、net9、net10 测试并保留证据。未通过最终门槛前不发布规模化结论。
+**Acceptance Gates** All included scale tests clean up repeatably. Journal and metadata are consistent after failures. Permission and space errors are isolated and do not corrupt existing data. Codex reviews design and independent review findings before each merge, verifies builds and net8, net9, and net10 tests, and retains evidence. Release v2.3.0 publishes only tested paths. Excluded paths are Windows 10M flat with no result and Linux 10M refused at preflight, so do not claim all cases were cleaned up. Stages 2, 3, and 4 remain experimental and disabled by default with promotion gates not met under the single-writer boundary.
 
-**失败与回滚** 资源不足或环境不隔离时不运行 10M 用例，只记录容量限制。测试失败回滚对应实现，不删除现场证据，不放宽断言。
+**Failure and Rollback** Do not run the 10M case when resources are insufficient or the environment is not isolated. Record only the capacity limitation. Revert the corresponding implementation on test failure without deleting retained evidence or relaxing assertions.
 
-## 主要文件映射
+## Main File Map
 
-除 `tests/` 开头的仓库根路径外，下表路径均相对于 `src/Locus.Storage`。
+Except for repository-root paths starting with `tests/`, all paths in the table are relative to `src/Locus.Storage`.
 
-| 阶段 | 主要文件 |
+| Stage | Main Files |
 |---|---|
-| 0 | `tests/Locus.Benchmarks/MetadataColdStartMemoryCommand.cs`、`tests/Locus.Benchmarks/MetadataColdStartMemoryCommand.ProjectionRoundtrip.cs` 与对应基准测试 |
-| 1 | `Data/MetadataRepository.ProjectionCompletion.cs`、`QueueEventProjectionService.Completion.cs`、`QueueProjectionMetadataState.cs`、`Data/DirectoryQuotaRepository.ProjectionCounts.cs`、恢复与写入存储实现 |
-| 2 | `Data/MetadataRepository.ProjectionRebuild.cs`、`Data/MetadataRepository.ProjectionSparse.cs`、`Data/MetadataRepository.cs` |
-| 3 | `ProjectionSnapshotReader.cs`、`IProjectionSnapshotSource.cs`、`Data/MetadataRepository.ProjectionSnapshot.cs`、`QueueEventProjectionService.SnapshotDigest.cs` |
-| 4 | `Data/MetadataRepository.ProjectionBaseline.cs`、`Data/MetadataRepository.ProjectionSparse.cs`、`QueueEventProjectionService.cs`、`FileQueueEventJournal.cs`、`QueueEventJournalOptions.cs` |
-| Q | `DirectoryQuotaManager.cs`、`Data/DirectoryQuotaRepository.cs`、`Data/DirectoryQuotaRepository.ProjectionCounts.cs`、`IQuotaProjectionMaintenanceStore.cs`（不含元数据分页） |
-| F | `tests/Locus.Benchmarks` 中的离线压力用例；`tests/Locus.Storage.Tests` 与 `tests/Locus.FileSystem.Tests` 仅保留小型回归用例 |
+| 0 | `tests/Locus.Benchmarks/MetadataColdStartMemoryCommand.cs`, `tests/Locus.Benchmarks/MetadataColdStartMemoryCommand.ProjectionRoundtrip.cs`, `tests/Locus.Benchmarks/MetadataColdStartMemoryCommand.ProjectionMetrics.cs`, `tests/Locus.Benchmarks/MetadataColdStartMemoryCommand.WriteLatency.cs`, `tests/Locus.Benchmarks/ProjectionCrashCheckCommand.cs`, and `tests/Locus.Benchmarks/analyze-projection-io.py` |
+| 1 | `Data/MetadataRepository.ProjectionCompletion.cs`, `Data/MetadataRepository.ProjectionGeneration.cs`, `QueueEventProjectionService.Completion.cs`, `QueueEventProjectionService.Admission.cs`, `QueueProjectionMetadataState.cs`, `Data/DirectoryQuotaRepository.ProjectionCounts.cs`, `StoragePool.cs`, `TenantQuotaManager.cs`, recovery and write-store implementations. Tests `tests/Locus.Storage.Tests/QueueEventProjectionServiceTests.cs`, `StoragePoolQuotaReservationTests.cs`, `TenantQuotaManagerTests.cs`, and `tests/Locus.IntegrationTests/ProjectionAdmissionTests.cs` |
+| 2 | `Data/MetadataRepository.ProjectionRebuild.cs`, `Data/MetadataRepository.PrivateRebuild.cs`, `Data/MetadataRepository.ProjectionSparse.cs`, `Data/MetadataRepository.cs`. Tests `tests/Locus.Storage.Tests/MetadataRepositoryBatchCommandReuseTests.cs` and `PrivateRebuildTests.cs` |
+| 3 | `ProjectionSnapshotReader.cs`, `ProjectionSnapshotBlocks.cs`, `IProjectionSnapshotSource.cs`, `Data/MetadataRepository.ProjectionSnapshot.cs`, `QueueEventProjectionService.Blocks.cs`, `QueueEventProjectionService.SnapshotDigest.cs`. Tests `tests/Locus.Storage.Tests/ProjectionSnapshotBlocksTests.cs` and `ProjectionShadowTests.cs` |
+| 4 | `Data/MetadataRepository.ProjectionBaseline.cs`, `Data/MetadataRepository.DurableBaseline.cs`, `Data/MetadataRepository.ProjectionSparse.cs`, `QueueEventProjectionService.cs`, `FileQueueEventJournal.cs`, `QueueEventJournalOptions.cs`. Test `tests/Locus.Storage.Tests/DurableBaselineTests.cs` |
+| Q | `DirectoryQuotaManager.cs`, `Data/DirectoryQuotaRepository.cs`, `Data/DirectoryQuotaRepository.Paging.cs`, `Data/DirectoryQuotaRepository.Bounds.cs`, `Data/DirectoryQuotaRepository.ProjectionCounts.cs`, `DirectoryQuotaRepositoryProjectionStore.cs`, `IQuotaProjectionMaintenanceStore.cs` (excluding metadata pagination). Tests `tests/Locus.Storage.Tests/QuotaPagingTests.cs`, `QuotaRepositoryBoundsTests.cs`, `DirectoryQuotaCacheBoundTests.cs`. Benchmark `tests/Locus.Benchmarks/QuotaScaleCommand.cs` |
+| F | Offline stress cases in `tests/Locus.Benchmarks/PhysicalScaleCommand.cs`. `tests/Locus.Storage.Tests` and `tests/Locus.FileSystem.Tests` keep small regression cases only. |

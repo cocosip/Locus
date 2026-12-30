@@ -523,6 +523,26 @@ namespace Locus.Storage.Tests
         }
 
         [Fact]
+        public async Task ApplyAcceptedProjectionAsync_WithConsumeReservationFalse_PreservesLiveReservation()
+        {
+            const string directoryPath = "/logical/no-consume";
+
+            await _quotaManager.IncrementFileCountAsync(TenantId, directoryPath, CancellationToken.None);
+
+            var consumedReservation = await _quotaManager.ApplyAcceptedProjectionAsync(
+                TenantId,
+                directoryPath,
+                consumeReservation: false,
+                CancellationToken.None);
+
+            Assert.False(consumedReservation);
+            Assert.Equal(2, await _quotaManager.GetFileCountAsync(TenantId, directoryPath, CancellationToken.None));
+            var quota = await _repository.GetAsync(TenantId, directoryPath, CancellationToken.None);
+            Assert.NotNull(quota);
+            Assert.Equal(1, quota!.CurrentCount);
+        }
+
+        [Fact]
         public async Task ApplyDeleteSucceededProjectionAsync_DecrementsProjectedCountWithoutTouchingReservations()
         {
             const string directoryPath = "/logical/delete";

@@ -5,10 +5,12 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.IO.Abstractions;
+using System.Linq;
 using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
 using Locus.Core.Models;
+using Locus.Core.Validation;
 using Locus.Storage.Data;
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -51,40 +53,93 @@ namespace Locus.Benchmarks
                 return 1;
             }
 
+            try
+            {
+                return await RunCoreAsync(options).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or SqliteException)
+            {
+                Console.Error.WriteLine($"FAILED: {ex.GetType().Name}: {ex.Message}");
+                return 2;
+            }
+        }
+
+        private static async Task<int> RunCoreAsync(Options options)
+        {
+            try
+            {
+                TenantIdValidator.Validate(options.TenantId, nameof(options.TenantId));
+            }
+            catch (ArgumentException ex)
+            {
+                Console.Error.WriteLine($"FAILED: invalid --tenant: {ex.Message}");
+                return 1;
+            }
+
             var fileSystem = new System.IO.Abstractions.FileSystem();
-            var root = string.IsNullOrWhiteSpace(options.RootDirectory)
-                ? Path.Combine(Path.GetTempPath(), $"locus-metadata-cold-start-{Guid.NewGuid():N}")
+            var explicitRoot = string.IsNullOrWhiteSpace(options.RootDirectory)
+                ? null
                 : Path.GetFullPath(options.RootDirectory!);
+            var root = explicitRoot ?? Path.Combine(Path.GetTempPath(), $"locus-metadata-cold-start-{Guid.NewGuid():N}");
             var metadataDirectory = Path.Combine(root, "metadata");
             var dbPath = Path.Combine(metadataDirectory, options.TenantId, "metadata.db");
+            string? seedDbPath = null;
+            var preserveRoot = false;
+            DatasetCounts counts;
 
             if (options.ReuseSeeded)
             {
-                if (!Directory.Exists(root))
+                var seedRoot = explicitRoot!;
+                seedDbPath = Path.Combine(seedRoot, "metadata", options.TenantId, "metadata.db");
+                if (!Directory.Exists(seedRoot))
                 {
-                    Console.Error.WriteLine($"FAILED: --reuse-seeded requires an existing --root directory: {root}");
+                    Console.Error.WriteLine($"FAILED: --reuse-seeded requires an existing --root directory: {seedRoot}");
                     return 1;
                 }
 
-                if (!File.Exists(dbPath))
+                if (!File.Exists(seedDbPath))
                 {
-                    Console.Error.WriteLine($"FAILED: --reuse-seeded requires an existing tenant metadata database: {dbPath}");
+                    Console.Error.WriteLine($"FAILED: --reuse-seeded requires an existing tenant metadata database: {seedDbPath}");
                     return 1;
+                }
+
+                var walPath = seedDbPath + "-wal";
+                var journalPath = seedDbPath + "-journal";
+                if ((File.Exists(walPath) && new System.IO.FileInfo(walPath).Length > 0)
+                    || (File.Exists(journalPath) && new System.IO.FileInfo(journalPath).Length > 0))
+                {
+                    Console.Error.WriteLine($"FAILED: --reuse-seeded requires an offline seeded database without non-empty WAL/journal files: {seedDbPath}");
+                    return 1;
+                }
+
+                root = Path.Combine(Path.GetTempPath(), $"locus-metadata-cold-start-{Guid.NewGuid():N}");
+                metadataDirectory = Path.Combine(root, "metadata");
+                dbPath = Path.Combine(metadataDirectory, options.TenantId, "metadata.db");
+            }
+            else
+            {
+                if (explicitRoot != null && Directory.Exists(root))
+                {
+                    if (Directory.EnumerateFileSystemEntries(root).Any())
+                    {
+                        Console.Error.WriteLine($"FAILED: --root must be empty or missing for a fresh run: {root}");
+                        return 1;
+                    }
+
+                    preserveRoot = true;
                 }
             }
 
             Console.WriteLine(
                 $"Running {ScenarioName}: cold={options.ColdCount}, hot={options.HotCount}, batchSize={options.StartupLoadBatchSize}, tenant={options.TenantId}");
             Console.WriteLine($"Root={root}");
+            if (options.ReuseSeeded)
+                Console.WriteLine($"SeedRoot={explicitRoot}");
 
             try
             {
-                DatasetCounts counts;
                 if (!options.ReuseSeeded)
                 {
-                    if (Directory.Exists(root) && !options.KeepDirectory)
-                        Directory.Delete(root, recursive: true);
-
                     Directory.CreateDirectory(metadataDirectory);
                     InitializeTenantDatabase(fileSystem, metadataDirectory, options);
 
@@ -98,6 +153,9 @@ namespace Locus.Benchmarks
                 }
                 else
                 {
+                    Directory.CreateDirectory(Path.GetDirectoryName(dbPath)!);
+                    File.Copy(seedDbPath!, dbPath, overwrite: false);
+
                     counts = ReadCounts(dbPath);
                     var expectedTotal = (long)options.ColdCount + options.HotCount;
                     if (counts.Hot != options.HotCount
@@ -131,9 +189,15 @@ namespace Locus.Benchmarks
                     enableBackgroundPersistence: false,
                     startupLoadBatchSize: options.StartupLoadBatchSize);
 
-                var firstPending = await repository
-                    .GetNextPendingFileAsync(options.TenantId, CancellationToken.None)
-                    .ConfigureAwait(false);
+                // Reused startup hydrates via a pure lookup: GetNextPendingFileAsync leases a row and
+                // rewrites ProcessingStartTime to the current time, changing the logical digest between runs.
+                var firstPending = options.ReuseSeeded
+                    ? await repository
+                        .GetAsync(options.TenantId, "hot-00000000", CancellationToken.None)
+                        .ConfigureAwait(false)
+                    : await repository
+                        .GetNextPendingFileAsync(options.TenantId, CancellationToken.None)
+                        .ConfigureAwait(false);
                 startupStopwatch.Stop();
 
                 var afterStartup = MemorySnapshot.Capture("after-startup-load");
@@ -180,17 +244,49 @@ namespace Locus.Benchmarks
                         return projectionExitCode;
                 }
 
+                if (options.ProjectionWriteLatency)
+                {
+                    var writeLatencyExitCode = await RunProjectionWriteLatencyAsync(
+                        fileSystem,
+                        options.TenantId,
+                        options.DurableTracking).ConfigureAwait(false);
+                    if (writeLatencyExitCode != 0)
+                        return writeLatencyExitCode;
+                }
+
                 Console.WriteLine("PASS: cold metadata rows remained in SQLite and were not loaded into the hot cache.");
                 return 0;
             }
             finally
             {
-                if (!options.KeepDirectory)
+                if (options.ReuseSeeded)
                 {
                     try
                     {
                         if (Directory.Exists(root))
                             Directory.Delete(root, recursive: true);
+                    }
+                    catch (Exception ex)
+                    {
+                        Console.Error.WriteLine($"Warning: failed to delete temporary benchmark root {root}: {ex.Message}");
+                    }
+
+                    if (options.KeepDirectory)
+                        Console.WriteLine($"Preserved supplied seed root: {explicitRoot}");
+                }
+                else if (!options.KeepDirectory)
+                {
+                    try
+                    {
+                        if (preserveRoot)
+                        {
+                            if (Directory.Exists(metadataDirectory))
+                                Directory.Delete(metadataDirectory, recursive: true);
+                        }
+                        else if (Directory.Exists(root))
+                        {
+                            Directory.Delete(root, recursive: true);
+                        }
                     }
                     catch (Exception ex)
                     {
@@ -220,7 +316,8 @@ namespace Locus.Benchmarks
 
         private static void SeedRows(string dbPath, Options options)
         {
-            using var conn = new SqliteConnection($"Data Source={dbPath};Pooling=False");
+            using var conn = new SqliteConnection(
+                new SqliteConnectionStringBuilder { DataSource = dbPath, Pooling = false }.ToString());
             conn.Open();
 
             ExecuteNonQuery(conn, "PRAGMA journal_mode=MEMORY;");
@@ -325,7 +422,8 @@ VALUES (
 
         private static DatasetCounts ReadCounts(string dbPath)
         {
-            using var conn = new SqliteConnection($"Data Source={dbPath};Pooling=False");
+            using var conn = new SqliteConnection(
+                new SqliteConnectionStringBuilder { DataSource = dbPath, Pooling = false }.ToString());
             conn.Open();
 
             var total = ExecuteScalarLong(conn, "SELECT COUNT(1) FROM files;");
@@ -517,6 +615,48 @@ VALUES (
                         }
                         break;
 
+                    case "--projection-write-latency":
+                        if (!bool.TryParse(value, out options.ProjectionWriteLatency))
+                        {
+                            error = "--projection-write-latency must be true or false.";
+                            return false;
+                        }
+                        break;
+
+                    case "--private-rebuild":
+                        if (!bool.TryParse(value, out options.PrivateRebuild))
+                        {
+                            error = "--private-rebuild must be true or false.";
+                            return false;
+                        }
+                        break;
+
+                    case "--snapshot-blocks":
+                        var snapshotBlocks = value.Trim().ToLowerInvariant();
+                        if (snapshotBlocks != "raw" && snapshotBlocks != "deflate")
+                        {
+                            error = "--snapshot-blocks must be raw or deflate.";
+                            return false;
+                        }
+                        options.SnapshotBlocks = snapshotBlocks;
+                        break;
+
+                    case "--restart-projection":
+                        if (!bool.TryParse(value, out options.RestartProjection))
+                        {
+                            error = "--restart-projection must be true or false.";
+                            return false;
+                        }
+                        break;
+
+                    case "--durable-tracking":
+                        if (!bool.TryParse(value, out options.DurableTracking))
+                        {
+                            error = "--durable-tracking must be true or false.";
+                            return false;
+                        }
+                        break;
+
                     case "--reuse-seeded":
                         if (!bool.TryParse(value, out options.ReuseSeeded))
                         {
@@ -529,6 +669,27 @@ VALUES (
                         error = $"Unknown argument '{optionName}'.";
                         return false;
                 }
+            }
+
+            if (options.PrivateRebuild && !options.ProjectionRoundtrip)
+            {
+                error = "--private-rebuild requires --projection-roundtrip.";
+                return false;
+            }
+            if (options.SnapshotBlocks != null && !options.ProjectionRoundtrip)
+            {
+                error = "--snapshot-blocks requires --projection-roundtrip.";
+                return false;
+            }
+            if (options.RestartProjection && !options.ProjectionRoundtrip)
+            {
+                error = "--restart-projection requires --projection-roundtrip.";
+                return false;
+            }
+            if (options.DurableTracking && !options.RestartProjection && !options.ProjectionWriteLatency)
+            {
+                error = "--durable-tracking requires --restart-projection or --projection-write-latency.";
+                return false;
             }
 
             if (options.ReuseSeeded)
@@ -567,6 +728,10 @@ VALUES (
             optionName = arg;
             if (string.Equals(arg, "--keep", StringComparison.OrdinalIgnoreCase)
                 || string.Equals(arg, "--projection-roundtrip", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(arg, "--projection-write-latency", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(arg, "--private-rebuild", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(arg, "--restart-projection", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(arg, "--durable-tracking", StringComparison.OrdinalIgnoreCase)
                 || string.Equals(arg, "--reuse-seeded", StringComparison.OrdinalIgnoreCase))
             {
                 value = "true";
@@ -593,12 +758,17 @@ VALUES (
             Console.WriteLine("  --hot <count>               Hot rows to seed. Default: 100");
             Console.WriteLine("  --batch <count>             Startup load batch size. Default: 2000");
             Console.WriteLine("  --tenant <id>               Tenant id. Default: memory-tenant");
-            Console.WriteLine("  --root <path>               Optional benchmark root directory");
-            Console.WriteLine("  --keep                      Keep generated SQLite files after the run");
+            Console.WriteLine("  --root <path>               Optional benchmark root directory (must be empty or missing for a fresh run)");
+            Console.WriteLine("  --keep                      Keep generated SQLite files after the run (does not keep a --reuse-seeded working copy)");
             Console.WriteLine("  --attach-delay <seconds>    Wait after seeding so external profilers can attach");
             Console.WriteLine("  --cold-query-limit <count>  Cold cleanup page probe size. Default: 100");
             Console.WriteLine("  --projection-roundtrip[=true|false]  Run opt-in projection snapshot/rebuild/state roundtrip");
-            Console.WriteLine("  --reuse-seeded[=true|false] Reuse existing --root dataset (requires --root, --keep, --projection-roundtrip)");
+            Console.WriteLine("  --projection-write-latency[=true|false]  Run isolated synchronous metadata-only write latency probe");
+            Console.WriteLine("  --private-rebuild[=true|false]  Enable private empty rebuild for the isolated fresh target (requires --projection-roundtrip)");
+            Console.WriteLine("  --snapshot-blocks <raw|deflate>  Set source snapshot v2 shadow block mode (requires --projection-roundtrip)");
+            Console.WriteLine("  --restart-projection[=true|false]  Reopen the source repository between remove and rebuild (requires --projection-roundtrip)");
+            Console.WriteLine("  --durable-tracking[=true|false]  Enable durable projection tracking on reopen (requires --restart-projection) or as the write latency B arm (requires --projection-write-latency)");
+            Console.WriteLine("  --reuse-seeded[=true|false] Copy an existing offline --root dataset (no non-empty WAL/journal) to a temporary root, leaving --root unchanged (requires --root, --keep, --projection-roundtrip)");
         }
 
         private sealed class Options
@@ -612,6 +782,11 @@ VALUES (
             public int AttachDelaySeconds;
             public int ColdQueryLimit = 100;
             public bool ProjectionRoundtrip;
+            public bool ProjectionWriteLatency;
+            public bool PrivateRebuild;
+            public string? SnapshotBlocks;
+            public bool RestartProjection;
+            public bool DurableTracking;
             public bool ReuseSeeded;
         }
 

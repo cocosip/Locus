@@ -35,6 +35,8 @@ namespace Locus.Benchmarks
             var quotaDirectory = Path.Combine(projectionRoot, "quota");
             var snapshotPath = Path.Combine(queueDirectory, options.TenantId, "projection.snapshot.json");
             var errors = new List<string>();
+            MetadataRepository? reopenedSourceRepository = null;
+            QueueEventProjectionService? sourceProjectionService = null;
 
             Console.WriteLine();
             Console.WriteLine("=== Projection Roundtrip Result ===");
@@ -52,14 +54,19 @@ namespace Locus.Benchmarks
                 {
                     QueueDirectory = queueDirectory,
                 };
+                if (options.SnapshotBlocks != null)
+                    journalOptions.SnapshotBlockShadowMode = options.SnapshotBlocks!;
 
                 using var journal = new FileQueueEventJournal(
                     fileSystem,
                     NullLogger<FileQueueEventJournal>.Instance,
                     journalOptions);
-                using var projectionService = new QueueEventProjectionService(
+                var sourceRepository = repository;
+                if (options.DurableTracking)
+                    sourceRepository.DurableProjectionTrackingEnabled = true;
+                sourceProjectionService = new QueueEventProjectionService(
                     journal,
-                    repository,
+                    sourceRepository,
                     Mock.Of<ITenantQuotaManager>(),
                     Mock.Of<IDirectoryQuotaManager>(),
                     fileSystem,
@@ -82,16 +89,20 @@ namespace Locus.Benchmarks
 
                 var snapshotWatch = Stopwatch.StartNew();
                 var snapshotAllocatedBefore = GetAllocatedBytes();
-                var snapshotState = await projectionService
+                var snapshotState = await sourceProjectionService
                     .SnapshotTenantAsync(options.TenantId, CancellationToken.None)
                     .ConfigureAwait(false);
                 var snapshotAllocatedBytes = GetAllocatedBytes() - snapshotAllocatedBefore;
                 snapshotWatch.Stop();
 
                 var snapshotBytes = File.Exists(snapshotPath) ? new System.IO.FileInfo(snapshotPath).Length : 0L;
+                var sidecarPath = snapshotPath + ".v2";
+                var sidecarBytes = File.Exists(sidecarPath) ? new System.IO.FileInfo(sidecarPath).Length : 0L;
                 if (snapshotBytes <= 0)
                     AddProjectionError(errors, $"Projection snapshot file is missing or empty: {snapshotPath}.");
                 ValidateProjectionState("snapshot", snapshotState, options.TenantId, counts.Total, errors);
+
+                var originalLogicalDigest = ComputeProjectionLogicalDigest(dbPath, options.TenantId);
 
                 var coldFileKey = options.ColdCount > 0 ? "cold-00000000" : null;
                 var coldFileRemoved = false;
@@ -101,7 +112,7 @@ namespace Locus.Benchmarks
                 {
                     removeWatch.Start();
                     var removeAllocatedBefore = GetAllocatedBytes();
-                    coldFileRemoved = await repository
+                    coldFileRemoved = await sourceRepository
                         .RemoveAsync(options.TenantId, coldFileKey, CancellationToken.None)
                         .ConfigureAwait(false);
                     removeAllocatedBytes = GetAllocatedBytes() - removeAllocatedBefore;
@@ -120,21 +131,75 @@ namespace Locus.Benchmarks
                             $"SQL counts after removing cold file mismatch: expected total={counts.Total - 1}, hot={counts.Hot}, cold={counts.Cold - 1}; actual total={countsAfterRemove.Total}, hot={countsAfterRemove.Hot}, cold={countsAfterRemove.Cold}.");
                     }
 
-                    var removedMetadata = await repository
+                    var removedMetadata = await sourceRepository
                         .GetAsync(options.TenantId, coldFileKey, CancellationToken.None)
                         .ConfigureAwait(false);
                     if (removedMetadata != null)
                         AddProjectionError(errors, $"Cold file '{coldFileKey}' is still readable after removal.");
                 }
 
-                var rebuildWatch = Stopwatch.StartNew();
-                var rebuildAllocatedBefore = GetAllocatedBytes();
-                var rebuildState = await projectionService
-                    .RebuildTenantAsync(options.TenantId, CancellationToken.None)
-                    .ConfigureAwait(false);
-                var rebuildAllocatedBytes = GetAllocatedBytes() - rebuildAllocatedBefore;
-                rebuildWatch.Stop();
+                var sourceRestartWatch = new Stopwatch();
+                if (options.RestartProjection)
+                {
+                    sourceRestartWatch.Start();
+                    sourceProjectionService.Dispose();
+                    sourceRepository.Dispose();
+                    var sourceMetadataDirectory = Path.GetDirectoryName(Path.GetDirectoryName(dbPath)!)!;
+                    reopenedSourceRepository = new MetadataRepository(
+                        fileSystem,
+                        NullLogger<MetadataRepository>.Instance,
+                        sourceMetadataDirectory,
+                        enableBackgroundPersistence: false,
+                        startupLoadBatchSize: options.StartupLoadBatchSize);
+                    if (options.DurableTracking)
+                        reopenedSourceRepository.DurableProjectionTrackingEnabled = true;
+                    sourceRepository = reopenedSourceRepository;
+                    sourceProjectionService = new QueueEventProjectionService(
+                        journal,
+                        sourceRepository,
+                        Mock.Of<ITenantQuotaManager>(),
+                        Mock.Of<IDirectoryQuotaManager>(),
+                        fileSystem,
+                        journalOptions,
+                        NullLogger<QueueEventProjectionService>.Instance,
+                        quotaMaintenanceStore: new DirectoryQuotaRepositoryProjectionMaintenanceStore(realQuotaRepository));
+                    sourceRestartWatch.Stop();
+                }
 
+                var sourceMeasurement = new ProjectionRebuildMeasurement(
+                    "Source",
+                    sourceRepository,
+                    dbPath,
+                    quotaDirectory,
+                    snapshotPath,
+                    options.TenantId);
+                var sourceStageRowsBefore = sourceRepository.ProjectionStageRows;
+                var rebuildWatch = sourceMeasurement.Start();
+                var rebuildAllocatedBefore = GetAllocatedBytes();
+                QueueProjectionTenantState rebuildState;
+                long rebuildAllocatedBytes;
+                try
+                {
+                    rebuildState = await sourceProjectionService
+                        .RebuildTenantAsync(options.TenantId, CancellationToken.None)
+                        .ConfigureAwait(false);
+                    rebuildAllocatedBytes = GetAllocatedBytes() - rebuildAllocatedBefore;
+                }
+                finally
+                {
+                    sourceMeasurement.Stop(rebuildWatch);
+                }
+                var sourceStagedRows = sourceRepository.ProjectionStageRows - sourceStageRowsBefore;
+                if (options.DurableTracking && sourceStagedRows != 1)
+                {
+                    AddProjectionError(
+                        errors,
+                        $"rebuild: durable baseline staged {sourceStagedRows} dirty row(s); expected exactly 1 removed cold row.");
+                }
+
+                var sourceValidationWatch = Stopwatch.StartNew();
+                var sourceLogicalDigest = ComputeProjectionLogicalDigest(dbPath, options.TenantId);
+                ValidateProjectionLogicalDigest("rebuild", originalLogicalDigest, sourceLogicalDigest, errors);
                 var expectedQuotaFiles = CountExpectedQuotaFiles(options);
                 var (tenantQuotaCount, directoryQuotaCount) = await ValidateProjectionQuotasAsync(
                     realQuotaRepository,
@@ -145,13 +210,14 @@ namespace Locus.Benchmarks
 
                 ValidateProjectionState("rebuild", rebuildState, options.TenantId, counts.Total, errors);
                 await ValidateProjectionRepositoryAsync(
-                    repository,
+                    sourceRepository,
                     dbPath,
                     options.TenantId,
                     counts,
                     coldFileKey,
                     "rebuild",
                     errors).ConfigureAwait(false);
+                sourceValidationWatch.Stop();
 
                 var stateQueryMs = new double[ProjectionStateQueryCount];
                 QueueProjectionTenantState? lastState = null;
@@ -160,7 +226,7 @@ namespace Locus.Benchmarks
                 for (var i = 0; i < ProjectionStateQueryCount; i++)
                 {
                     var callWatch = Stopwatch.StartNew();
-                    var state = await projectionService
+                    var state = await sourceProjectionService
                         .GetTenantStateAsync(options.TenantId, CancellationToken.None)
                         .ConfigureAwait(false);
                     callWatch.Stop();
@@ -172,7 +238,7 @@ namespace Locus.Benchmarks
                 stateQueryWatch.Stop();
 
                 var finalValidation = await ValidateProjectionRepositoryAsync(
-                    repository,
+                    sourceRepository,
                     dbPath,
                     options.TenantId,
                     counts,
@@ -212,6 +278,8 @@ namespace Locus.Benchmarks
                     freshMetadataDirectory,
                     enableBackgroundPersistence: false,
                     startupLoadBatchSize: options.StartupLoadBatchSize);
+                if (options.PrivateRebuild)
+                    freshRepository.PrivateEmptyRebuildEnabled = true;
                 using var freshProjectionService = new QueueEventProjectionService(
                     journal,
                     freshRepository,
@@ -222,14 +290,41 @@ namespace Locus.Benchmarks
                     NullLogger<QueueEventProjectionService>.Instance,
                     quotaMaintenanceStore: new DirectoryQuotaRepositoryProjectionMaintenanceStore(freshQuotaRepository));
 
-                var freshRebuildWatch = Stopwatch.StartNew();
+                var freshMeasurement = new ProjectionRebuildMeasurement(
+                    "Fresh",
+                    freshRepository,
+                    freshDbPath,
+                    freshQuotaDirectory,
+                    snapshotPath,
+                    options.TenantId);
+                var freshRebuildWatch = freshMeasurement.Start();
                 var freshRebuildAllocatedBefore = GetAllocatedBytes();
-                var freshRebuildState = await freshProjectionService
-                    .RebuildTenantAsync(options.TenantId, CancellationToken.None)
-                    .ConfigureAwait(false);
-                var freshRebuildAllocatedBytes = GetAllocatedBytes() - freshRebuildAllocatedBefore;
-                freshRebuildWatch.Stop();
+                QueueProjectionTenantState freshRebuildState;
+                long freshRebuildAllocatedBytes;
+                try
+                {
+                    freshRebuildState = await freshProjectionService
+                        .RebuildTenantAsync(options.TenantId, CancellationToken.None)
+                        .ConfigureAwait(false);
+                    freshRebuildAllocatedBytes = GetAllocatedBytes() - freshRebuildAllocatedBefore;
+                }
+                finally
+                {
+                    freshMeasurement.Stop(freshRebuildWatch);
+                }
+                if (options.PrivateRebuild
+                    && (!freshMeasurement.HasMarker("before-index")
+                        || !freshMeasurement.HasMarker("after-index")
+                        || !freshMeasurement.HasMarker("after-index-validation")))
+                {
+                    AddProjectionError(
+                        errors,
+                        "fresh-rebuild: private empty rebuild branch was not taken (expected before-index, after-index, and after-index-validation markers).");
+                }
 
+                var freshValidationWatch = Stopwatch.StartNew();
+                var freshLogicalDigest = ComputeProjectionLogicalDigest(freshDbPath, options.TenantId);
+                ValidateProjectionLogicalDigest("fresh-rebuild", originalLogicalDigest, freshLogicalDigest, errors);
                 ValidateProjectionState("fresh-rebuild", freshRebuildState, options.TenantId, counts.Total, errors);
                 var freshValidation = await ValidateProjectionRepositoryAsync(
                     freshRepository,
@@ -245,14 +340,21 @@ namespace Locus.Benchmarks
                     expectedQuotaFiles,
                     "fresh-rebuild",
                     errors).ConfigureAwait(false);
+                freshValidationWatch.Stop();
 
                 var peakWorkingSet64 = GetProcessPeakWorkingSet64();
                 var finalCounts = finalValidation.SqlCounts;
                 var hotCachedCount = finalValidation.HotCacheEntries;
                 Console.WriteLine($"InitialJournalBaseOffset={initialJournalBaseOffset} InitialJournalTailOffset={initialJournalTailOffset}");
-                Console.WriteLine($"SnapshotElapsedMs={snapshotWatch.Elapsed.TotalMilliseconds:F3} SnapshotAllocatedBytes={snapshotAllocatedBytes} SnapshotBytes={snapshotBytes} SnapshotStateFileCount={snapshotState.SnapshotFileCount}");
-                Console.WriteLine($"RemoveColdFileKey={coldFileKey ?? "none"} ColdFileRemoved={coldFileRemoved} RemoveElapsedMs={removeWatch.Elapsed.TotalMilliseconds:F3} RemoveAllocatedBytes={removeAllocatedBytes}");
-                Console.WriteLine($"RebuildElapsedMs={rebuildWatch.Elapsed.TotalMilliseconds:F3} RebuildAllocatedBytes={rebuildAllocatedBytes} RebuildStateFileCount={rebuildState.SnapshotFileCount}");
+                Console.WriteLine($"SourceSnapshotElapsedMs={snapshotWatch.Elapsed.TotalMilliseconds:F3} SourceSnapshotAllocatedBytes={snapshotAllocatedBytes} SnapshotBytes={snapshotBytes} SnapshotStateFileCount={snapshotState.SnapshotFileCount}");
+                if (options.SnapshotBlocks != null)
+                {
+                    Console.WriteLine($"SnapshotBlockShadowMode={options.SnapshotBlocks} SnapshotSidecarPath={sidecarPath} SnapshotSidecarBytes={sidecarBytes} SnapshotSidecarElapsedMs={snapshotWatch.Elapsed.TotalMilliseconds:F3} (elapsed includes the source snapshot write)");
+                }
+                Console.WriteLine($"RemoveColdFileKey={coldFileKey ?? "none"} ColdFileRemoved={coldFileRemoved} SourceRemoveElapsedMs={removeWatch.Elapsed.TotalMilliseconds:F3} SourceRemoveAllocatedBytes={removeAllocatedBytes}");
+                if (options.RestartProjection)
+                    Console.WriteLine($"SourceRestartElapsedMs={sourceRestartWatch.Elapsed.TotalMilliseconds:F3} DurableProjectionTrackingEnabled={options.DurableTracking}");
+                Console.WriteLine($"SourceRebuildElapsedMs={rebuildWatch.Elapsed.TotalMilliseconds:F3} SourceRebuildAllocatedBytes={rebuildAllocatedBytes} SourceRebuildStateFileCount={rebuildState.SnapshotFileCount}");
                 Console.WriteLine($"StateQueries={ProjectionStateQueryCount} StateQueryTotalMs={stateQueryTotalMs:F3} StateQueryAvgMs={stateQueryAvgMs:F3} StateQueryMinMs={stateQueryMinMs:F3} StateQueryMaxMs={stateQueryMaxMs:F3} StateQueryAllocatedBytes={stateQueryAllocatedBytes}");
                 Console.WriteLine($"StateQueryCallMs={stateQueryCallMs}");
                 Console.WriteLine($"FinalSqlTotal={finalCounts.Total} FinalSqlHot={finalCounts.Hot} FinalSqlCold={finalCounts.Cold} FinalSqlCompleted={finalCounts.Completed}");
@@ -263,6 +365,16 @@ namespace Locus.Benchmarks
                 Console.WriteLine($"FreshRebuildElapsedMs={freshRebuildWatch.Elapsed.TotalMilliseconds:F3} FreshRebuildAllocatedBytes={freshRebuildAllocatedBytes} FreshRebuildStateFileCount={freshRebuildState.SnapshotFileCount}");
                 Console.WriteLine($"FreshSqlTotal={freshValidation.SqlCounts.Total} FreshSqlHot={freshValidation.SqlCounts.Hot} FreshSqlCold={freshValidation.SqlCounts.Cold} FreshSqlCompleted={freshValidation.SqlCounts.Completed} FreshHotCacheEntries={freshValidation.HotCacheEntries} FreshQuotaTenantCurrentCount={freshTenantQuotaCount} FreshQuotaDirectoryCurrentCount={freshDirectoryQuotaCount}");
                 Console.WriteLine($"ProcessPeakWorkingSet64={peakWorkingSet64} ({FormatBytes(peakWorkingSet64)}; process-wide, includes seeding and projection roundtrip)");
+                sourceMeasurement.Print(sourceValidationWatch.Elapsed.TotalMilliseconds);
+                freshMeasurement.Print(freshValidationWatch.Elapsed.TotalMilliseconds);
+                Console.WriteLine($"LogicalSha256Original={originalLogicalDigest.Sha256} LogicalSha256Rebuild={sourceLogicalDigest.Sha256} LogicalSha256Fresh={freshLogicalDigest.Sha256} LogicalRows={freshLogicalDigest.RowCount}");
+                var freshWriteRatio = "unknown";
+                if (freshMeasurement.TryGetProcessWriteProxyDelta(out var freshWriteBytes)
+                    && freshLogicalDigest.EncodedBytes > 0)
+                {
+                    freshWriteRatio = ((double)freshWriteBytes / freshLogicalDigest.EncodedBytes).ToString("F6", CultureInfo.InvariantCulture);
+                }
+                Console.WriteLine($"FreshLogicalEncodedBytes={freshLogicalDigest.EncodedBytes} FreshWriteRatio={freshWriteRatio} (fresh process write proxy bytes / fresh logical encoded bytes, not physical I/O)");
 
                 if (errors.Count > 0)
                 {
@@ -282,6 +394,8 @@ namespace Locus.Benchmarks
             }
             finally
             {
+                sourceProjectionService?.Dispose();
+                reopenedSourceRepository?.Dispose();
                 CleanupProjectionRoot(projectionRoot, options.KeepDirectory && !options.ReuseSeeded);
             }
         }

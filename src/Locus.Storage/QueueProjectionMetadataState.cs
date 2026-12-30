@@ -59,6 +59,17 @@ namespace Locus.Storage
             writable.Remove(ReservationOwnerKey);
         }
 
+        public static bool HasReservationOwner(FileMetadata metadata, string? reservationOwner)
+        {
+            if (metadata == null)
+                throw new ArgumentNullException(nameof(metadata));
+
+            return reservationOwner != null
+                && metadata.Metadata != null
+                && metadata.Metadata.TryGetValue(ReservationOwnerKey, out var owner)
+                && string.Equals(owner, reservationOwner, StringComparison.Ordinal);
+        }
+
         public static bool IsDeadLetterProjectionApplied(FileMetadata metadata)
         {
             if (metadata == null)

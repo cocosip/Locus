@@ -123,6 +123,7 @@ namespace Locus.Storage
             _recordFailureStates = new ConcurrentDictionary<string, ProjectionRecordFailureState>(StringComparer.Ordinal);
             _currentProjectionBatch = new AsyncLocal<IQueueProjectionBatch?>();
             _currentQuotaLedger = new AsyncLocal<ProjectionQuotaLedger?>();
+            ConfigureQuotaAdmission();
         }
 
         /// <inheritdoc/>
@@ -388,7 +389,6 @@ namespace Locus.Storage
         public async Task<QueueProjectionTenantState> GetTenantStateAsync(string tenantId, CancellationToken ct = default)
         {
             ValidateTenantId(tenantId);
-            await EnsureProjectionCompletionAsync(tenantId, ct).ConfigureAwait(false);
             return await BuildTenantStateAsync(tenantId, ct).ConfigureAwait(false);
         }
 
@@ -420,8 +420,9 @@ namespace Locus.Storage
                 {
                     _logger.LogWarning(
                         ex,
-                        "Deferred queue projection replay for tenant {TenantId} because the physical file could not be verified",
-                        tenantId);
+                        "Deferred queue projection replay for tenant {TenantId}: {Reason}",
+                        tenantId,
+                        ex.Message);
                 }
 
                 await FlushDirtyCursorStateIfNeededAsync(tenantId, force: true, CancellationToken.None).ConfigureAwait(false);
@@ -619,8 +620,9 @@ namespace Locus.Storage
                         {
                             _logger.LogWarning(
                                 ex,
-                                "Deferred queue projection rebuild for tenant {TenantId} because the physical file could not be verified",
-                                tenantId);
+                                "Deferred queue projection rebuild for tenant {TenantId}: {Reason}",
+                                tenantId,
+                                ex.Message);
                         }
 
                         await ReconcileQuotaCountsAfterRebuildAsync(tenantId, ct).ConfigureAwait(false);
@@ -688,6 +690,7 @@ namespace Locus.Storage
                     var tenantQuotaManager = _tenantQuotaManager as TenantQuotaManager;
                     Dictionary<string, int>? rebuiltReservationCounts = null;
 
+                    store.Repository.ReportProjectionProbe("stage-start");
                     if (_fileSystem.File.Exists(snapshotPath))
                     {
                         try
@@ -700,7 +703,7 @@ namespace Locus.Storage
                             {
                                 var stagedBaseline = false;
                                 if (stream.CanSeek
-                                    && stage.GetBaselineDigest(baseOffset, tailOffset) != null)
+                                    && stage.GetBaselineDigest(baseOffset, tailOffset, ct) != null)
                                 {
                                     stream.Position = 0;
                                     var digest = await ComputeSnapshotDigestAsync(stream, ct).ConfigureAwait(false);
@@ -754,6 +757,7 @@ namespace Locus.Storage
                             $"Projection rebuild for tenant '{tenantId}' requires a snapshot because the journal base offset is {baseOffset}.");
                     }
 
+                    store.Repository.ReportProjectionProbe("snapshot-loaded");
                     var cursor = new ProjectionCursor { Offset = snapshotCursorOffset };
                     var offset = snapshotCursorOffset;
                     var replayedRecord = false;
@@ -823,7 +827,20 @@ namespace Locus.Storage
                         }
                     }
 
+                    store.Repository.ReportProjectionProbe("replay-end");
                     await stage.FlushAsync(ct).ConfigureAwait(false);
+                    store.Repository.ReportProjectionProbe("diff-end");
+                    var previousGeneration = stage.ReadDurableProjectionGeneration();
+                    try
+                    {
+                        cursor.Generation = checked(previousGeneration + 1);
+                    }
+                    catch (OverflowException ex)
+                    {
+                        throw new InvalidDataException(
+                            $"Projection generation for tenant '{tenantId}' cannot be advanced beyond {previousGeneration}; an explicit projection rebuild is required.",
+                            ex);
+                    }
                     if (tenantQuotaManager != null && tenantQuotaManager.HasReservations(tenantId))
                     {
                         rebuiltReservationCounts = stage.GetRebuiltReservations(
@@ -838,7 +855,9 @@ namespace Locus.Storage
                         cursor,
                         reservationOwner,
                         rebuiltReservationCounts);
+                    store.Repository.ReportProjectionProbe("publish-start");
                     await stage.PublishAsync(ct).ConfigureAwait(false);
+                    store.Repository.ReportProjectionProbe("publish-end");
 
                     cursorOffset = offset;
                     _recordFailureStates.TryRemove(tenantId, out _);
@@ -940,8 +959,9 @@ namespace Locus.Storage
             {
                 _logger.LogWarning(
                     ex,
-                    "Deferred queue projection for tenant {TenantId} because the physical file could not be verified",
-                    tenantId);
+                    "Deferred queue projection for tenant {TenantId}: {Reason}",
+                    tenantId,
+                    ex.Message);
                 return new TenantProjectionOutcome(advanced: false, hasBacklog: true, failed: true);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -1120,7 +1140,8 @@ namespace Locus.Storage
 
             var cursorOffset = batch.NextOffset;
             ProjectionMaintenanceWork? maintenanceWork = null;
-            if (_options.EnableCompaction
+            if (!IsSnapshotBlockShadowEnabled()
+                && _options.EnableCompaction
                 && batch.ReachedEndOfFile
                 && await ShouldCompactTenantAsync(tenantId, cursorOffset, ct).ConfigureAwait(false))
             {
@@ -1424,18 +1445,33 @@ namespace Locus.Storage
 
         private async Task ProjectAcceptedAsync(QueueEventRecord record, CancellationToken ct)
         {
+            if (_tenantQuotaManager is TenantQuotaManager builtInTenantQuotaManager
+                && builtInTenantQuotaManager.IsAcceptedProjectionInFlight(record.TenantId, record.FileKey))
+            {
+                throw new DeferredProjectionException(
+                    record.TenantId,
+                    record.FileKey,
+                    record.PhysicalPath ?? string.Empty,
+                    "Accepted projection is deferred because the originating queue enqueue is still in flight.");
+            }
+
             var existing = await GetExistingMetadataAsync(record, ct).ConfigureAwait(false);
             if (existing != null)
             {
                 if (QueueProjectionMetadataState.IsAcceptedProjectionApplied(existing))
                     return;
 
+                var consumeReservation = ShouldConsumeBuiltInAcceptedReservation(existing);
+                var tenantProjectionApplied = false;
+                var directoryProjectionApplied = false;
                 var tenantReservationConsumed = false;
                 var directoryReservationConsumed = false;
                 try
                 {
-                    tenantReservationConsumed = await ApplyAcceptedTenantProjectionAsync(record.TenantId, ct).ConfigureAwait(false);
-                    directoryReservationConsumed = await ApplyAcceptedDirectoryProjectionAsync(record.TenantId, existing.DirectoryPath, ct).ConfigureAwait(false);
+                    tenantReservationConsumed = await ApplyAcceptedTenantProjectionAsync(record.TenantId, consumeReservation, ct).ConfigureAwait(false);
+                    tenantProjectionApplied = true;
+                    directoryReservationConsumed = await ApplyAcceptedDirectoryProjectionAsync(record.TenantId, existing.DirectoryPath, consumeReservation, ct).ConfigureAwait(false);
+                    directoryProjectionApplied = true;
 
                     var updated = existing.Clone();
                     QueueProjectionMetadataState.MarkAcceptedProjectionApplied(updated);
@@ -1452,7 +1488,9 @@ namespace Locus.Storage
                     await RollbackAcceptedProjectionAsync(
                         record.TenantId,
                         existing.DirectoryPath,
+                        tenantProjectionApplied,
                         tenantReservationConsumed,
+                        directoryProjectionApplied,
                         directoryReservationConsumed).ConfigureAwait(false);
                     throw;
                 }
@@ -1714,12 +1752,19 @@ namespace Locus.Storage
                 return null;
 
             var metadata = BuildMetadata(record, fallbackStatus);
+            // Older journal records without projected metadata have no owner proof for a live
+            // reservation; in-flight accepted writes are deferred before reaching this path.
+            const bool consumeReservation = false;
+            var tenantProjectionApplied = false;
+            var directoryProjectionApplied = false;
             var tenantReservationConsumed = false;
             var directoryReservationConsumed = false;
             try
             {
-                tenantReservationConsumed = await ApplyAcceptedTenantProjectionAsync(record.TenantId, ct).ConfigureAwait(false);
-                directoryReservationConsumed = await ApplyAcceptedDirectoryProjectionAsync(record.TenantId, metadata.DirectoryPath, ct).ConfigureAwait(false);
+                tenantReservationConsumed = await ApplyAcceptedTenantProjectionAsync(record.TenantId, consumeReservation, ct).ConfigureAwait(false);
+                tenantProjectionApplied = true;
+                directoryReservationConsumed = await ApplyAcceptedDirectoryProjectionAsync(record.TenantId, metadata.DirectoryPath, consumeReservation, ct).ConfigureAwait(false);
+                directoryProjectionApplied = true;
 
                 QueueProjectionMetadataState.MarkAcceptedProjectionApplied(metadata);
                 await UpsertProjectedFileAsync(metadata, ct).ConfigureAwait(false);
@@ -1735,7 +1780,9 @@ namespace Locus.Storage
                 await RollbackAcceptedProjectionAsync(
                     record.TenantId,
                     metadata.DirectoryPath,
+                    tenantProjectionApplied,
                     tenantReservationConsumed,
+                    directoryProjectionApplied,
                     directoryReservationConsumed).ConfigureAwait(false);
                 throw;
             }
@@ -2015,18 +2062,64 @@ namespace Locus.Storage
             if (_cursorCache.TryGetValue(tenantId, out var cached))
                 return CloneCursor(cached.Cursor);
 
+            var builtInStore = _projectionStore as MetadataRepositoryQueueProjectionStore;
+            var durableGeneration = 0L;
+            var durableOffsetFloor = 0L;
+            var hasDurableGeneration = false;
+            if (builtInStore != null)
+            {
+                var durable = builtInStore.Repository.ReadProjectionGeneration(tenantId);
+                if (durable.HasValue)
+                {
+                    durableGeneration = durable.Value.Generation;
+                    durableOffsetFloor = durable.Value.CursorOffset;
+                    hasDurableGeneration = true;
+                }
+            }
+
             var path = GetCursorPath(tenantId);
             ProjectionCursor cursor;
             if (!_fileSystem.File.Exists(path))
             {
+                if (builtInStore != null && hasDurableGeneration)
+                {
+                    throw new InvalidDataException(
+                        $"Projection cursor for tenant '{tenantId}' is missing; an explicit projection rebuild is required.");
+                }
+
                 cursor = new ProjectionCursor();
             }
             else
             {
-                using (var stream = _fileSystem.File.Open(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                try
                 {
-                    cursor = await JsonSerializer.DeserializeAsync<ProjectionCursor>(stream, JsonOptions, ct).ConfigureAwait(false)
-                        ?? new ProjectionCursor();
+                    using (var stream = _fileSystem.File.Open(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                    {
+                        cursor = await JsonSerializer.DeserializeAsync<ProjectionCursor>(stream, JsonOptions, ct).ConfigureAwait(false)
+                            ?? new ProjectionCursor();
+                    }
+                }
+                catch (JsonException ex) when (builtInStore != null)
+                {
+                    throw new InvalidDataException(
+                        $"Projection cursor for tenant '{tenantId}' is invalid; an explicit projection rebuild is required.",
+                        ex);
+                }
+            }
+
+            if (builtInStore != null)
+            {
+                var invalid = cursor.Generation != durableGeneration || cursor.Offset < durableOffsetFloor;
+                if (!invalid && hasDurableGeneration)
+                {
+                    var tailOffset = await _journal.GetTailOffsetAsync(tenantId, ct).ConfigureAwait(false);
+                    invalid = cursor.Offset > tailOffset;
+                }
+
+                if (invalid)
+                {
+                    throw new InvalidDataException(
+                        $"Projection cursor for tenant '{tenantId}' does not match durable projection generation {durableGeneration}; an explicit projection rebuild is required.");
                 }
             }
 
@@ -2057,7 +2150,16 @@ namespace Locus.Storage
             foreach (var tenantId in _cursorCache.Keys)
             {
                 ct.ThrowIfCancellationRequested();
-                await FlushDirtyCursorStateIfNeededAsync(tenantId, force, ct).ConfigureAwait(false);
+                var projectionLock = GetTenantProjectionLock(tenantId);
+                await projectionLock.WaitAsync(ct).ConfigureAwait(false);
+                try
+                {
+                    await FlushDirtyCursorStateIfNeededAsync(tenantId, force, ct).ConfigureAwait(false);
+                }
+                finally
+                {
+                    projectionLock.Release();
+                }
             }
         }
 
@@ -2068,6 +2170,18 @@ namespace Locus.Storage
 
             if (!force && DateTime.UtcNow - cached.LastPersistedAtUtc < CursorPersistenceDebounce)
                 return;
+
+            if (_projectionStore is MetadataRepositoryQueueProjectionStore store)
+            {
+                var durable = store.Repository.ReadProjectionGeneration(tenantId);
+                var durableGeneration = durable?.Generation ?? 0L;
+                var durableOffsetFloor = durable?.CursorOffset ?? 0L;
+                if (cached.Cursor.Generation != durableGeneration || cached.Cursor.Offset < durableOffsetFloor)
+                {
+                    throw new InvalidDataException(
+                        $"Refusing to persist stale projection cursor for tenant '{tenantId}' at generation {cached.Cursor.Generation}; durable generation is {durableGeneration} and an explicit projection rebuild is required.");
+                }
+            }
 
             await PersistCursorStateAsync(tenantId, cached.Cursor, ct).ConfigureAwait(false);
         }
@@ -2145,6 +2259,9 @@ namespace Locus.Storage
 
         private async Task<bool> ShouldCompactTenantAsync(string tenantId, long cursorOffset, CancellationToken ct)
         {
+            if (IsSnapshotBlockShadowEnabled())
+                return false;
+
             var tailOffset = await _journal.GetTailOffsetAsync(tenantId, ct).ConfigureAwait(false);
             var baseOffset = await _journal.GetBaseOffsetAsync(tenantId, ct).ConfigureAwait(false);
             return tailOffset >= cursorOffset
@@ -2222,9 +2339,19 @@ namespace Locus.Storage
 
         private async Task<ProjectionCursor> GetEffectiveCursorStateAsync(string tenantId, CancellationToken ct)
         {
-            var cursor = await LoadCursorStateAsync(tenantId, ct).ConfigureAwait(false);
-            cursor.Offset = await NormalizeCursorOffsetAsync(tenantId, cursor.Offset, ct).ConfigureAwait(false);
-            return cursor;
+            var projectionLock = GetTenantProjectionLock(tenantId);
+            await projectionLock.WaitAsync(ct).ConfigureAwait(false);
+            try
+            {
+                await EnsureProjectionCompletionLockedAsync(tenantId, ct).ConfigureAwait(false);
+                var cursor = await LoadCursorStateAsync(tenantId, ct).ConfigureAwait(false);
+                cursor.Offset = await NormalizeCursorOffsetAsync(tenantId, cursor.Offset, ct).ConfigureAwait(false);
+                return cursor;
+            }
+            finally
+            {
+                projectionLock.Release();
+            }
         }
 
         private async Task<long> GetEffectiveCursorOffsetAsync(string tenantId, CancellationToken ct)
@@ -2317,7 +2444,7 @@ namespace Locus.Storage
                 snapshotRows?.Dispose();
             }
 
-            if (maintenanceWork.CompactAfterSnapshot)
+            if (maintenanceWork.CompactAfterSnapshot && !IsSnapshotBlockShadowEnabled())
             {
                 await _journal
                     .CompactAsync(tenantId, snapshotCapture.CursorOffset, ct)
@@ -2365,6 +2492,12 @@ namespace Locus.Storage
             var fileCount = 0;
             byte[]? snapshotDigest = null;
             var baselineCounts = pinnedRows != null ? new SnapshotBaselineDirectoryCounts() : null;
+            var shadowModeEnabled = IsSnapshotBlockShadowEnabled();
+            var shadowCompress = shadowModeEnabled && GetSnapshotBlockShadowCompress();
+            var shadowGeneration = shadowModeEnabled
+                ? await ResolveSnapshotBlockGenerationAsync(tenantId, ct).ConfigureAwait(false)
+                : 0L;
+            string? shadowTempPath = null;
             try
             {
                 using (var stream = _fileSystem.File.Open(tempPath, FileMode.Create, FileAccess.Write, FileShare.None))
@@ -2412,8 +2545,25 @@ namespace Locus.Storage
                     await DurableFileWrite.FlushToDiskAsync(stream, ct).ConfigureAwait(false);
                 }
 
+                if (shadowModeEnabled)
+                {
+                    shadowTempPath = await PrepareSnapshotBlockShadowAsync(
+                        tenantId,
+                        tempPath,
+                        shadowGeneration,
+                        snapshotCapture.CursorOffset,
+                        fileCount,
+                        shadowCompress,
+                        ct).ConfigureAwait(false);
+                }
+
                 var tempStamp = TryReadSnapshotFileStamp(tempPath);
                 await ReplaceFileAtomicallyAsync(tempPath, snapshotPath, ct).ConfigureAwait(false);
+                if (shadowTempPath != null)
+                {
+                    await ReplaceFileAtomicallyAsync(shadowTempPath, GetSnapshotBlockPath(tenantId), ct).ConfigureAwait(false);
+                }
+
                 if (pinnedRows != null && snapshotDigest != null)
                 {
                     pinnedRows.TryRegisterBaseline(
@@ -2445,6 +2595,8 @@ namespace Locus.Storage
             catch
             {
                 TryDeleteSnapshotTempFile(tempPath);
+                if (shadowTempPath != null)
+                    TryDeleteSnapshotTempFile(shadowTempPath);
                 throw;
             }
         }
@@ -2903,10 +3055,24 @@ namespace Locus.Storage
             }
         }
 
-        private async Task<bool> ApplyAcceptedTenantProjectionAsync(string tenantId, CancellationToken ct)
+        private bool ShouldConsumeBuiltInAcceptedReservation(FileMetadata existing)
+        {
+            return _tenantQuotaManager is TenantQuotaManager builtInTenantQuotaManager
+                && QueueProjectionMetadataState.IsAcceptedProjectionPending(existing)
+                && QueueProjectionMetadataState.HasReservationOwner(existing, builtInTenantQuotaManager.ReservationOwner);
+        }
+
+        private async Task<bool> ApplyAcceptedTenantProjectionAsync(string tenantId, bool consumeReservation, CancellationToken ct)
         {
             if (_currentProjectionBatch.Value is MetadataRepository.ProjectionRebuild)
                 return false;
+
+            if (_tenantQuotaManager is TenantQuotaManager builtInTenantQuotaManager)
+            {
+                return await builtInTenantQuotaManager
+                    .ApplyAcceptedProjectionAsync(tenantId, consumeReservation, ct)
+                    .ConfigureAwait(false);
+            }
 
             if (_tenantQuotaManager is ITenantQuotaProjectionManager tenantQuotaProjectionManager)
             {
@@ -2942,6 +3108,7 @@ namespace Locus.Storage
         {
             return new ProjectionCursor
             {
+                Generation = cursor.Generation,
                 Offset = cursor.Offset,
                 LastSequenceNumber = cursor.LastSequenceNumber,
                 GapDetected = cursor.GapDetected,
@@ -2951,10 +3118,17 @@ namespace Locus.Storage
             };
         }
 
-        private async Task<bool> ApplyAcceptedDirectoryProjectionAsync(string tenantId, string directoryPath, CancellationToken ct)
+        private async Task<bool> ApplyAcceptedDirectoryProjectionAsync(string tenantId, string directoryPath, bool consumeReservation, CancellationToken ct)
         {
             if (_currentProjectionBatch.Value is MetadataRepository.ProjectionRebuild)
                 return false;
+
+            if (_directoryQuotaManager is DirectoryQuotaManager builtInDirectoryQuotaManager)
+            {
+                return await builtInDirectoryQuotaManager
+                    .ApplyAcceptedProjectionAsync(tenantId, directoryPath, consumeReservation, ct)
+                    .ConfigureAwait(false);
+            }
 
             if (_directoryQuotaManager is IDirectoryQuotaProjectionManager directoryQuotaProjectionManager)
             {
@@ -3042,73 +3216,81 @@ namespace Locus.Storage
         private async Task RollbackAcceptedProjectionAsync(
             string tenantId,
             string directoryPath,
+            bool tenantProjectionApplied,
             bool tenantRestoreReservation,
+            bool directoryProjectionApplied,
             bool directoryRestoreReservation)
         {
             if (_currentProjectionBatch.Value is MetadataRepository.ProjectionRebuild)
                 return;
 
-            if (_directoryQuotaManager is IDirectoryQuotaProjectionManager directoryQuotaProjectionManager)
+            if (directoryProjectionApplied)
             {
-                try
+                if (_directoryQuotaManager is IDirectoryQuotaProjectionManager directoryQuotaProjectionManager)
                 {
-                    await directoryQuotaProjectionManager
-                        .RollbackAcceptedProjectionAsync(tenantId, directoryPath, directoryRestoreReservation, default)
-                        .ConfigureAwait(false);
+                    try
+                    {
+                        await directoryQuotaProjectionManager
+                            .RollbackAcceptedProjectionAsync(tenantId, directoryPath, directoryRestoreReservation, default)
+                            .ConfigureAwait(false);
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger.LogError(
+                            ex,
+                            "Failed to rollback projected directory quota increment for tenant {TenantId}, directory {DirectoryPath}",
+                            tenantId,
+                            directoryPath);
+                    }
                 }
-                catch (Exception ex)
+                else if (directoryRestoreReservation)
                 {
-                    _logger.LogError(
-                        ex,
-                        "Failed to rollback projected directory quota increment for tenant {TenantId}, directory {DirectoryPath}",
-                        tenantId,
-                        directoryPath);
-                }
-            }
-            else if (directoryRestoreReservation)
-            {
-                try
-                {
-                    await _directoryQuotaManager.DecrementFileCountAsync(tenantId, directoryPath, default).ConfigureAwait(false);
-                }
-                catch (Exception ex)
-                {
-                    _logger.LogError(
-                        ex,
-                        "Failed to rollback projected directory quota increment for tenant {TenantId}, directory {DirectoryPath}",
-                        tenantId,
-                        directoryPath);
+                    try
+                    {
+                        await _directoryQuotaManager.DecrementFileCountAsync(tenantId, directoryPath, default).ConfigureAwait(false);
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger.LogError(
+                            ex,
+                            "Failed to rollback projected directory quota increment for tenant {TenantId}, directory {DirectoryPath}",
+                            tenantId,
+                            directoryPath);
+                    }
                 }
             }
 
-            if (_tenantQuotaManager is ITenantQuotaProjectionManager tenantQuotaProjectionManager)
+            if (tenantProjectionApplied)
             {
-                try
+                if (_tenantQuotaManager is ITenantQuotaProjectionManager tenantQuotaProjectionManager)
                 {
-                    await tenantQuotaProjectionManager
-                        .RollbackAcceptedProjectionAsync(tenantId, tenantRestoreReservation, default)
-                        .ConfigureAwait(false);
+                    try
+                    {
+                        await tenantQuotaProjectionManager
+                            .RollbackAcceptedProjectionAsync(tenantId, tenantRestoreReservation, default)
+                            .ConfigureAwait(false);
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger.LogError(
+                            ex,
+                            "Failed to rollback projected tenant quota increment for tenant {TenantId}",
+                            tenantId);
+                    }
                 }
-                catch (Exception ex)
+                else if (tenantRestoreReservation)
                 {
-                    _logger.LogError(
-                        ex,
-                        "Failed to rollback projected tenant quota increment for tenant {TenantId}",
-                        tenantId);
-                }
-            }
-            else if (tenantRestoreReservation)
-            {
-                try
-                {
-                    await _tenantQuotaManager.DecrementFileCountAsync(tenantId, default).ConfigureAwait(false);
-                }
-                catch (Exception ex)
-                {
-                    _logger.LogError(
-                        ex,
-                        "Failed to rollback projected tenant quota increment for tenant {TenantId}",
-                        tenantId);
+                    try
+                    {
+                        await _tenantQuotaManager.DecrementFileCountAsync(tenantId, default).ConfigureAwait(false);
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger.LogError(
+                            ex,
+                            "Failed to rollback projected tenant quota increment for tenant {TenantId}",
+                            tenantId);
+                    }
                 }
             }
         }
@@ -3148,7 +3330,9 @@ namespace Locus.Storage
                     await RollbackAcceptedProjectionAsync(
                         entry.TenantId,
                         entry.DirectoryPath,
+                        true,
                         entry.TenantReservationConsumed,
+                        true,
                         entry.DirectoryReservationConsumed).ConfigureAwait(false);
                     continue;
                 }
@@ -3167,6 +3351,8 @@ namespace Locus.Storage
 
         private sealed class ProjectionCursor
         {
+            public long Generation { get; set; }
+
             public long Offset { get; set; }
 
             public long LastSequenceNumber { get; set; }

@@ -18,6 +18,15 @@ namespace Locus.Benchmarks
             if (MetadataPersistenceContentionCommand.ShouldRun(args))
                 return MetadataPersistenceContentionCommand.RunAsync(args).GetAwaiter().GetResult();
 
+            if (ProjectionCrashCheckCommand.ShouldRun(args))
+                return ProjectionCrashCheckCommand.RunAsync(args).GetAwaiter().GetResult();
+
+            if (args.Length > 0 && args[0] == "quota-scale")
+                return QuotaScaleCommand.RunAsync(args).GetAwaiter().GetResult();
+
+            if (PhysicalScaleCommand.ShouldRun(args))
+                return PhysicalScaleCommand.RunAsync(args).GetAwaiter().GetResult();
+
             BenchmarkSwitcher.FromAssembly(typeof(Program).Assembly).Run(args);
             return 0;
         }

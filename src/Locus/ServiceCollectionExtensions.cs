@@ -269,7 +269,13 @@ namespace Locus
             {
                 var quotaStore = sp.GetRequiredService<IQuotaProjectionStore>();
                 var logger = sp.GetRequiredService<ILogger<DirectoryQuotaManager>>();
-                return new DirectoryQuotaManager(quotaStore, logger);
+                var manager = new DirectoryQuotaManager(quotaStore, logger);
+                if (options.QueueEventJournal.Enabled && quotaStore is DirectoryQuotaRepositoryProjectionStore)
+                {
+                    manager.SetQuotaAdmissionGuard((tenantId, ct) =>
+                        sp.GetRequiredService<QueueEventProjectionService>().EnsureQuotaAdmissionAsync(tenantId, ct));
+                }
+                return manager;
             });
             services.AddSingleton<IDirectoryQuotaManager>(sp => sp.GetRequiredService<DirectoryQuotaManager>());
 
@@ -277,7 +283,13 @@ namespace Locus
             {
                 var quotaStore = sp.GetRequiredService<IQuotaProjectionStore>();
                 var logger = sp.GetRequiredService<ILogger<TenantQuotaManager>>();
-                return new TenantQuotaManager(quotaStore, logger);
+                var manager = new TenantQuotaManager(quotaStore, logger);
+                if (options.QueueEventJournal.Enabled && quotaStore is DirectoryQuotaRepositoryProjectionStore)
+                {
+                    manager.SetQuotaAdmissionGuard((tenantId, ct) =>
+                        sp.GetRequiredService<QueueEventProjectionService>().EnsureQuotaAdmissionAsync(tenantId, ct));
+                }
+                return manager;
             });
             services.AddSingleton<ITenantQuotaManager>(sp => sp.GetRequiredService<TenantQuotaManager>());
 

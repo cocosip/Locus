@@ -38,33 +38,57 @@ namespace Locus.Storage.Data
 
             internal IReadOnlyDictionary<string, int>? BaselineCounts { get; private set; }
 
-            internal byte[]? GetBaselineDigest(long baseOffset, long tailOffset)
+            internal byte[]? GetBaselineDigest(long baseOffset, long tailOffset, CancellationToken ct = default)
             {
+                ct.ThrowIfCancellationRequested();
                 lock (_repository.GetDatabaseLock(_tenantId))
                 {
+                    ct.ThrowIfCancellationRequested();
                     _baselineCandidate = null;
-                    if (!_repository._projectionBaselines.TryGetValue(_tenantId, out var baseline))
+                    _durableBaselineCandidate = null;
+                    if (_privateRebuild)
                         return null;
-                    if (!ReferenceEquals(baseline.MainConnection, _mainConnection))
-                        return null;
-                    if (!_repository._databases.TryGetValue(_tenantId, out var lazyConnection)
-                        || !lazyConnection.IsValueCreated
-                        || !ReferenceEquals(lazyConnection.Value, _mainConnection))
+                    var baseline = TrySelectInMemoryBaseline(baseOffset, tailOffset);
+                    if (baseline != null)
                     {
-                        return null;
+                        ct.ThrowIfCancellationRequested();
+                        _baselineCandidate = baseline;
+                        return baseline.Digest;
                     }
-                    if (baseline.CursorOffset < baseOffset || baseline.CursorOffset > tailOffset)
+                    ct.ThrowIfCancellationRequested();
+                    if (!_repository.DurableProjectionTrackingEnabled)
                         return null;
-                    if (baseline.Digest == null)
-                        return null;
-                    if (ReadMainDataVersion(_mainConnection, transaction: null) != baseline.DataVersion)
-                        return null;
-                    if (!IsProjectionWatchValid())
+                    if (!TryRecoverDurableBaseline(baseOffset, tailOffset, out var durableBaseline, ct)
+                        || durableBaseline == null)
                         return null;
 
-                    _baselineCandidate = baseline;
-                    return baseline.Digest;
+                    ct.ThrowIfCancellationRequested();
+                    _durableBaselineCandidate = durableBaseline;
+                    return durableBaseline.Digest;
                 }
+            }
+
+            private ProjectionBaseline? TrySelectInMemoryBaseline(long baseOffset, long tailOffset)
+            {
+                if (!_repository._projectionBaselines.TryGetValue(_tenantId, out var baseline))
+                    return null;
+                if (!ReferenceEquals(baseline.MainConnection, _mainConnection))
+                    return null;
+                if (!_repository._databases.TryGetValue(_tenantId, out var lazyConnection)
+                    || !lazyConnection.IsValueCreated
+                    || !ReferenceEquals(lazyConnection.Value, _mainConnection))
+                {
+                    return null;
+                }
+                if (baseline.CursorOffset < baseOffset || baseline.CursorOffset > tailOffset)
+                    return null;
+                if (baseline.Digest == null)
+                    return null;
+                if (ReadMainDataVersion(_mainConnection, transaction: null) != baseline.DataVersion)
+                    return null;
+                if (!IsProjectionWatchValid())
+                    return null;
+                return baseline;
             }
 
             internal bool TryStageBaseline(byte[] digest, CancellationToken ct)
@@ -77,39 +101,50 @@ namespace Locus.Storage.Data
                 lock (_repository.GetDatabaseLock(_tenantId))
                 {
                     ct.ThrowIfCancellationRequested();
-                    var candidate = _baselineCandidate;
-                    if (candidate == null || _sparse)
+                    if (_privateRebuild || _sparse)
                         return false;
-                    if (candidate.Digest == null || !digest.SequenceEqual(candidate.Digest))
+                    if (TryStageInMemoryBaseline(digest, transaction, ct))
+                        return true;
+                    if (!_repository.DurableProjectionTrackingEnabled)
                         return false;
-                    if (!ReferenceEquals(candidate.MainConnection, _mainConnection))
-                        return false;
-                    if (!_repository._projectionBaselines.TryGetValue(_tenantId, out var current)
-                        || !ReferenceEquals(current, candidate))
-                    {
-                        return false;
-                    }
-
-                    if (!_repository._databases.TryGetValue(_tenantId, out var lazyConnection)
-                        || !lazyConnection.IsValueCreated
-                        || !ReferenceEquals(lazyConnection.Value, _mainConnection))
-                    {
-                        return false;
-                    }
-
-                    if (ReadMainDataVersion(_mainConnection, transaction: null) != candidate.DataVersion)
-                        return false;
-                    if (!IsProjectionWatchValid())
-                        return false;
-
-                    StageUndoBaseline(transaction, ct);
-
-                    _sparse = true;
-                    BaselineCursorOffset = candidate.CursorOffset;
-                    BaselineFileCount = candidate.FileCount;
-                    BaselineCounts = candidate.Counts;
-                    return true;
+                    return TryStageDurableBaseline(digest, transaction, ct);
                 }
+            }
+
+            private bool TryStageInMemoryBaseline(byte[] digest, SqliteTransaction transaction, CancellationToken ct)
+            {
+                var candidate = _baselineCandidate;
+                if (candidate == null)
+                    return false;
+                if (candidate.Digest == null || !digest.SequenceEqual(candidate.Digest))
+                    return false;
+                if (!ReferenceEquals(candidate.MainConnection, _mainConnection))
+                    return false;
+                if (!_repository._projectionBaselines.TryGetValue(_tenantId, out var current)
+                    || !ReferenceEquals(current, candidate))
+                {
+                    return false;
+                }
+
+                if (!_repository._databases.TryGetValue(_tenantId, out var lazyConnection)
+                    || !lazyConnection.IsValueCreated
+                    || !ReferenceEquals(lazyConnection.Value, _mainConnection))
+                {
+                    return false;
+                }
+
+                if (ReadMainDataVersion(_mainConnection, transaction: null) != candidate.DataVersion)
+                    return false;
+                if (!IsProjectionWatchValid())
+                    return false;
+
+                StageUndoBaseline(transaction, ct);
+
+                _sparse = true;
+                BaselineCursorOffset = candidate.CursorOffset;
+                BaselineFileCount = candidate.FileCount;
+                BaselineCounts = candidate.Counts;
+                return true;
             }
 
             private void StageUndoBaseline(SqliteTransaction transaction, CancellationToken ct)

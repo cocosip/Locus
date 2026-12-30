@@ -163,6 +163,13 @@ namespace Locus.Storage
         public long MinBytesBeforeAutomaticSnapshot { get; set; } = 1L * 1024L * 1024L;
 
         /// <summary>
+        /// Gets or sets the explicit benchmark/test-only shadow mode for projection snapshot block
+        /// sidecars. Supported values are <c>null</c> (disabled), <c>raw</c>, and <c>deflate</c>.
+        /// Default: null.
+        /// </summary>
+        internal string? SnapshotBlockShadowMode { get; set; } = null;
+
+        /// <summary>
         /// Gets or sets a value indicating whether projected tenant journals should be compacted.
         /// Enabled by default so processed queue logs do not grow without bound once
         /// snapshot-based recovery is available in normal runtime operation.
@@ -250,6 +257,14 @@ namespace Locus.Storage
 
             if (MinBytesBeforeAutomaticSnapshot < 0)
                 throw new InvalidOperationException("QueueEventJournal.MinBytesBeforeAutomaticSnapshot cannot be negative");
+
+            if (SnapshotBlockShadowMode != null
+                && !string.Equals(SnapshotBlockShadowMode, "raw", StringComparison.Ordinal)
+                && !string.Equals(SnapshotBlockShadowMode, "deflate", StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException(
+                    "QueueEventJournal.SnapshotBlockShadowMode must be null, 'raw', or 'deflate'");
+            }
 
             if (MinBytesBeforeCompaction < 0)
                 throw new InvalidOperationException("QueueEventJournal.MinBytesBeforeCompaction cannot be negative");

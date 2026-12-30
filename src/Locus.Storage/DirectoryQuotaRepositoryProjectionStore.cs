@@ -37,7 +37,7 @@ namespace Locus.Storage
         /// <inheritdoc/>
         public Task UpdateQuotaAsync(string tenantId, DirectoryQuota quota, CancellationToken ct = default)
         {
-            return _repository.UpdateAsync(tenantId, quota, ct);
+            return _repository.UpdateConfigAsync(tenantId, quota, ct);
         }
 
         /// <inheritdoc/>

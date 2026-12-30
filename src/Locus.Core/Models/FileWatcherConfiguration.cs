@@ -61,9 +61,10 @@ namespace Locus.Core.Models
 
         /// <summary>
         /// Gets or sets the file patterns to include (e.g., "*.txt", "*.pdf").
-        /// If empty, all files are included.
+        /// Defaults to empty, which matches all files through FileDiscovery. Configuration binding appends,
+        /// so an explicit list filters files and wildcard entries are preserved.
         /// </summary>
-        public List<string> FilePatterns { get; set; } = ["*"];
+        public List<string> FilePatterns { get; set; } = [];
 
         /// <summary>
         /// Gets or sets the action to take after a file is successfully imported.

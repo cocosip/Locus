@@ -2,6 +2,12 @@
 
 This project uses [BenchmarkDotNet](https://benchmarkdotnet.org/) for performance benchmarking.
 
+## Release status for v2.3.0
+
+Release v2.3.0 publishes tested paths only. Windows and openEuler passed the 10k, 100k, and 1M matrix in flat and sharded layouts. Windows 10M sharded real zero-byte files passed with 10,000,000 files created, 10,000,000 unique names verified, all deleted, and zero remaining. A separate small replay and crash suite passed. Windows 10M flat was stopped to limit disk IO and has no result, so do not claim all cases were cleaned up. Linux 10M preflight was refused, including on openEuler. No further large runs are scheduled or needed for the default path. Stages 2 through 4 remain experimental and disabled by default with promotion gates not met under the single-writer boundary, and Stage 3 was not tested in the 24-run load-conditioned followup.
+
+Offline bulk physical runs and repeated large runs are opt-in and can cause significant disk wear from sustained file creation and deletion. Run them only with explicit intent and verified disk, inode, and cleanup headroom.
+
 ## Running the benchmarks
 
 ### Running all benchmarks
@@ -58,6 +64,12 @@ dotnet run -c Release --project tests/Locus.Benchmarks -- metadata-cold-start-me
 # Same harness with opt-in projection snapshot/rebuild/state roundtrip
 dotnet run -c Release --project tests/Locus.Benchmarks -- metadata-cold-start-memory --cold 100000 --hot 100 --projection-roundtrip
 
+# Projection roundtrip plus isolated synchronous metadata-only write latency probe
+dotnet run -c Release --project tests/Locus.Benchmarks -- metadata-cold-start-memory --cold 100000 --hot 100 --projection-roundtrip --projection-write-latency
+
+# Projection crash/recovery child-process check
+dotnet run -c Release --project tests/Locus.Benchmarks -- projection-crash-check
+
 # Queue journal format benchmarks (JSONL vs. binary)
 dotnet run -c Release --project tests/Locus.Benchmarks --filter "Locus.Benchmarks.QueueLogSingleRecordBenchmarks*"
 dotnet run -c Release --project tests/Locus.Benchmarks --filter "Locus.Benchmarks.QueueLogBurstBenchmarks*"
@@ -85,7 +97,9 @@ pwsh ./tests/Locus.Benchmarks/build-phase14-benchmark-panel.ps1
 
 > **Note**: BenchmarkDotNet filters use the fully qualified name `namespace.typeName.methodName` and do not support `|` OR syntax. Only one class can be filtered at a time.
 
-The 10M cold-row command omits `--root`, so it creates a unique root under the system temp path and deletes it in `finally` unless `--keep` is set. Reserve temporary disk headroom there for the metadata and quota databases, WAL growth, snapshot files, and rebuild staging temp files. Run the command from the repository root in Windows PowerShell as written above.
+The 10M cold-row command omits `--root`, so it creates a unique root under the system temp path and deletes it in `finally` unless `--keep` is set. Reserve temporary disk headroom there for the metadata and quota databases, WAL growth, snapshot files, and rebuild staging temp files. Run the command from the repository root in Windows PowerShell as written above. The 10M cold-row command is opt-in and can cause significant disk wear through sustained temporary writes, so repeated large runs need explicit intent and verified headroom.
+
+`metadata-cold-start-memory` defaults to a unique `locus-metadata-cold-start-<guid>` root under the system temp path and deletes it in `finally` unless `--keep` is set. Prefer omitting `--root`: for fresh seeding, an existing non-empty root is refused; a pre-existing empty root is preserved while generated metadata is removed unless `--keep` is set, and a new root created by the command is cleaned up unless `--keep` is set. `--reuse-seeded` uses a private copy. The projection roundtrip uses a separate `locus-metadata-projection-<guid>` temp directory and deletes it in `finally` unless `--keep` is set (always removed with `--reuse-seeded`); the write latency probe creates and deletes a unique `locus-metadata-write-latency-<guid>` temp directory per arm. `projection-crash-check` creates only `locus-bench-projection-crash-<marker>-<guid>` directories directly under the system temp path, validates that parent/prefix before cleanup, hard-kills its child processes, and removes each generated root in `finally`; cleanup failures are reported as warnings.
 
 ### Running a specific benchmark method
 
@@ -479,12 +493,43 @@ dataset (`Pending`, `Processing`, `Failed`) plus cold rows in `Completed`, `Dele
 counts, repeated state-query timings, final counts, and process `PeakWorkingSet64`. The command
 exits `0` on PASS and `2` on failure.
 
-`--reuse-seeded` reuses an existing `--root` dataset instead of seeding again. It requires
-`--root`, `--keep`, and `--projection-roundtrip`, and it validates that the reused dataset still
-matches the requested `--cold` and `--hot` counts. The roundtrip mutates the trusted test database,
-so point `--root` only at an isolated generated benchmark directory, never at user data or another
-shared database. In this mode only the source `--root` directory is kept; the separate roundtrip
-temporary directory is removed even when `--keep` is set.
+The roundtrip also computes a streaming SHA256 digest of the tenant's persisted `files` columns
+ordered by `file_key`, using explicit null/length framing, UTF-8 text, and canonical UTC
+timestamps. It compares the source and fresh rebuild digests with the original and prints
+`LogicalSha256Original`, `LogicalSha256Rebuild`, `LogicalSha256Fresh`, `LogicalRows`, and
+`FreshLogicalEncodedBytes`. This is a digest of persisted logical fields, not of physical file
+content or the snapshot JSON.
+
+Metric limits:
+
+- `ProbePhasesMs` values come from `ProjectionProbe` markers minus marker-sampling time.
+  `publishInclIndex` includes index work inside publish and `commitInclCheckpoint` includes commit
+  plus checkpoint; index and checkpoint are not broken down separately.
+- `PeakRegularFileBytes` samples only the explicit regular files `metadata.db`, its `-wal`, the
+  snapshot, and `quotas.db` plus its `-wal` at marker points. It excludes `-shm`, SQLite TEMP
+  tables/files, and directories. It labels `SimultaneousSumPeakBytes` (the sum at the largest
+  sampled point) and the independent component peaks `DbPeakBytes`, `WalPeakBytes`,
+  `SnapshotPeakBytes`, and `QuotaPeakBytes`; spikes between markers can be missed.
+- `ProcessWriteProxyBytes` and `FreshWriteRatio` (fresh process write proxy delta divided by
+  `FreshLogicalEncodedBytes`) use a process write proxy (Windows `WriteTransferCount` or Linux
+  `/proc/self/io` `wchar`), not physical I/O and not total write amplification; counters can be
+  `unknown` or unavailable.
+- `TotalCpuMs` is the process CPU delta around the rebuild only, and `ValidationElapsedMs` is
+  measured separately around post-rebuild validation; both are single non-statistical run
+  measurements that include framework, SQLite, and serialization overhead, but not seeding or
+  earlier phases. Allocated-byte deltas are measured around their individual phases, while
+  `ProcessPeakWorkingSet64` is the only process-wide value and includes seeding, all earlier
+  harness phases, and the still-open source repository.
+
+`--reuse-seeded` reuses an existing `--root` seed dataset instead of seeding again. It requires
+`--root`, `--keep`, and `--projection-roundtrip`; the seed database must be a closed, offline,
+pristine generated benchmark database with no pending WAL/journal files, and it must still match
+the requested `--cold` and `--hot` counts. The roundtrip works on a disposable temporary copy, so
+the source `--root` is preserved and the copy, including any separate roundtrip temp directory, is
+removed even when `--keep` is set; budget extra temporary disk for the copy. Point `--root` only at
+an isolated generated benchmark directory. Reused startup is a lookup (hydrating the cache through
+`GetAsync` for `hot-00000000`) rather than a lease, so it does not write `ProcessingStartTime`
+and is not comparable with regular startup.
 
 Limitations:
 
@@ -495,7 +540,7 @@ Limitations:
   empty (no records are appended). Journal/snapshot/cursor/state files, the quota SQLite
   databases, and the fresh metadata SQLite database (`<projectionRoot>/fresh-metadata`) are
   written under the unique projection temp directory, which is removed in `finally` unless
-  `--keep` is set (and always removed under `--reuse-seeded`).
+  `--keep` is set (the disposable working copy is always removed under `--reuse-seeded`).
 - The background `QueueEventProjectionService.ExecuteAsync` loop is not started; maintenance is
   invoked directly, so journal replay, compaction, automatic snapshots, and concurrency with the
   projector cycle are out of scope.
@@ -507,3 +552,158 @@ Limitations:
   async/runtime overhead for a single non-statistical run; `PeakWorkingSet64` is process-wide
   and includes seeding, all earlier harness phases, and the still-open source repository during
   the fresh rebuild.
+
+### Metadata projection write latency (`--projection-write-latency`)
+
+`metadata-cold-start-memory --projection-write-latency` is opt-in and runs after the cold-start
+checks and optional roundtrip. It is a synchronous metadata-only probe, not storage end-to-end.
+For three alternating-order A/B pairs, each arm creates a fresh `MetadataRepository`
+(`enableBackgroundPersistence: false`) in a unique `locus-metadata-write-latency-<guid>` temp
+directory, inserts 512 latency rows plus 32 warmup `Completed` rows via `AddOrUpdateAsync`, and
+times 512 individual updates. Arm B additionally registers a same-process projection snapshot
+baseline digest before warmup and checks after the timed writes that the baseline is still
+eligible. The probe validates the persisted row counts, prints per-pair p95 deltas and the median
+p95 for A and B, removes each arm temp directory in `finally` (warnings on cleanup failure), and
+exits `0` on success or `2` on failure.
+
+With `--durable-tracking`, the pair becomes arm A (in-memory TEMP baseline) versus arm B
+(durable-only baseline) instead of no baseline versus TEMP baseline. Arm B also verifies the
+durable baseline is still eligible, that its watch/undo rows match the 544 writes, and that no
+TEMP tracking or in-memory baseline remains. The probe is still synchronous metadata-only and does
+not measure storage or journal latency.
+
+### Projection maintenance flags (`--private-rebuild`, `--snapshot-blocks`, `--restart-projection`, `--durable-tracking`)
+
+These opt-in flags apply to `metadata-cold-start-memory` and require `--projection-roundtrip`
+(`--durable-tracking` also accepts `--projection-write-latency` as its trigger). Boolean flags
+accept `--flag` or `--flag=true|false`; `--snapshot-blocks` takes `raw` or `deflate` with a space
+or `=`.
+
+- `--private-rebuild`: enables private empty rebuild only on the isolated fresh target repository,
+  not on the source repository. It is eligible only for an offline fresh database whose `files`
+  table is empty, has no triggers, has no `projection_pending` or `projection_generation` table,
+  and has exactly the seven expected projection indexes. The rebuild loads rows in one main-database
+  transaction without a shadow database, drops the seven known indexes before loading and rebuilds
+  them at publish, validates index definitions, checks
+  `PRAGMA main.integrity_check` is `ok`, and commits only if `main.data_version` is unchanged. The
+  index build runs with a temporary `PRAGMA main.cache_size = -32768` (32 MiB page-cache hint on
+  the dedicated non-pooled staging connection); temp storage stays `FILE` and spillable, and
+  synchronization/durability pragmas are unchanged. If the target is not eligible, the normal
+  staged rebuild runs and the command reports the missing private-branch markers as a failure.
+- `--snapshot-blocks raw|deflate`: sets the source snapshot v2 shadow block mode. Each snapshot
+  write keeps the JSON snapshot authoritative and also writes a `.v2` block sidecar (raw or
+  deflate-compressed blocks) that is decoded and checked against the JSON generation, cursor, file
+  count, uncompressed length, and full digest before publication. No read path uses the sidecar,
+  journal compaction is disabled while shadow mode is enabled, and the mode adds sidecar disk space
+  and encoding/decoding work.
+- `--restart-projection`: after snapshot capture and cold-file removal, disposes the source
+  projection service and repository and reopens the source repository (and projection service)
+  before rebuilding. It reports `SourceRestartElapsedMs` and combines with `--durable-tracking`.
+- `--durable-tracking`: opts into durable projection tracking on the source repository (and on the
+  reopened source repository with `--restart-projection`). Durable tracking only replaces the
+  in-memory TEMP baseline: it persists watch/undo tables and four `main.files` triggers in
+  `metadata.db`, removes the TEMP/in-memory baseline, and survives repository reopen. Loading or
+  accepting a durable baseline performs a full tenant row witness scan (current rows plus undo
+  rows) and validates triggers, bindings, generation, and undo consistency; the undo watch is
+  bounded to 4096 keys or about 8 MiB and invalidates on overflow, key rename, or any validation or
+  `data_version`/`total_changes` mismatch, falling back to the full validated snapshot rebuild.
+  In the roundtrip the source rebuild is expected to stage exactly the one removed cold row.
+
+## Quota scale validation command
+
+```bash
+dotnet run -c Release --project tests/Locus.Benchmarks -- quota-scale --directories 1000000
+```
+
+`quota-scale` exercises `DirectoryQuotaRepository`, its maintenance store, and
+`DirectoryQuotaManager` on a unique `locus-bench-quota-scale-<guid>` temp directory that is removed
+in `finally` (cleanup failures warn). Use only the `quota-scale` form. `Program.cs` dispatches that
+command name only, so `--scenario quota-scale` is not accepted. `--directories N` or
+`--directories=N` selects distinct directories per round
+(default `10000`, range `1..1000000`). It runs three rounds of concurrent bulk reconciliation,
+page-snapshot flushing, and manager churn, then verifies row counts, binary-path page order,
+live counts, the kept hot directory limit/reservation behavior, and that the manager, repository
+cache, and repository atomic counters stay within 4096 with no remaining capacity waiters. It does
+not accept `--root` or `--keep`, does not simulate crashes; `--help` exits 0, parse errors exit 1,
+and runtime or validation failures exit 2. Large values still require temporary disk, time, and
+SQLite space proportional to the directory count.
+
+## Physical scale validation command
+
+```bash
+dotnet run -c Release --project tests/Locus.Benchmarks -- physical-scale --files 10000 --layout flat
+```
+
+Release v2.3.0 includes this command for Windows 10M sharded real zero-byte files, where
+10,000,000 files were created, 10,000,000 unique names verified, all deleted, and zero remaining.
+A separate small replay and crash suite passed. Windows 10M flat was stopped to limit disk IO and
+has no result, so do not claim all cases were cleaned up. Linux 10M preflight was refused,
+including on openEuler. No further large runs are scheduled or needed for the default path. Offline
+bulk physical runs and repeated large runs are opt-in and can cause significant disk wear from
+sustained file creation and deletion. Run them only with explicit intent and verified disk, inode,
+and cleanup headroom.
+
+Both `physical-scale ...` and `--scenario physical-scale ...` are accepted. Options are
+`--files N` (`1..10000000`, default `10000`) and `--layout flat|sharded` (default `flat`);
+`--root` is rejected and unknown arguments fail. Before creating anything, preflight checks temp
+filesystem free bytes plus Linux inode capacity and headroom (ext4 uses a lower zero-byte estimate
+and higher byte/inode headroom); insufficient capacity is refused. The bulk scale phase creates
+actual zero-byte files named `file-<D8>.zero` directly under the data root for `flat`, or under
+`min(256, files)` `shard-000...` directories for `sharded` (parallel creation starts at 100000
+files, with periodic mid-run headroom rechecks), verifies every name/path is unique with a
+streaming bitset, deletes them, and confirms zero remaining while printing create/verify/delete
+counts and milliseconds. This bulk phase does not write file content, metadata, or journal records.
+
+Separate checks then exercise real production components on a small scale. A small replay workspace
+with four real 4-byte files and a real non-empty journal verifies Accepted/completion/delete replay,
+an interrupted physical delete, two repository restarts, idempotent replay, cursor/lag, metadata/quota
+counts, and no pending completion. Fault injection runs permission-denied, disk-full, and cancellation
+faults at operation 3 during both create and delete, asserting partial operation counts and an
+unchanged canary file. The command then invokes `projection-crash-check`, which runs probe/recovery
+child processes and hard-kills probes at crash markers. These checks form the separate small replay
+and crash suite and do not count as bulk-scale evidence. A sentinel and no-link checks protect
+cleanup. Success removes the generated root and prints `PASS physical-scale`. Failure after root
+creation preserves the diagnostic root and path and exits 2. Preflight refusal exits 2 before any
+root is created. `--help` exits 0 and parse errors exit 1. On non-Linux systems inode preflight is
+unavailable.
+
+## Linux projection I/O strace analyzer
+
+On Linux, trace write syscalls during the projection roundtrip and analyze them with:
+
+```bash
+LOCUS_PROJECTION_IO_TRACE=1 strace -f -yy -s 64 -o trace.log \
+  -e trace=write,writev,pwrite64,pwritev,pwritev2,ftruncate \
+  dotnet run -c Release --project tests/Locus.Benchmarks -- \
+    metadata-cold-start-memory --projection-roundtrip > benchmark.log
+python3 tests/Locus.Benchmarks/analyze-projection-io.py trace.log benchmark.log
+```
+
+The analyzer prints JSON with source/fresh write totals, component and phase bytes, a SQLite TEMP
+high-water proxy, an implicit-checkpoint write proxy, and fresh amplification against
+`FreshLogicalEncodedBytes`. Components are classified by path (`metadata.db`, `quotas.db*`, WAL,
+`etilqs*` temp files including deleted, journal, cursor, other). `LOCUS_IO` phase markers are
+emitted to stderr only with `LOCUS_PROJECTION_IO_TRACE=1`; marker writes and fd 1/2 output are
+excluded from accounting. The analyzer fails closed (exit 1; wrong argument count exits 2) on
+missing/out-of-order markers, incomplete private markers, failed/killed runs, truncated or
+unfinished traces, unexpected syscalls/diagnostics, malformed lines, or missing/invalid single
+`FreshLogicalEncodedBytes` and required PASS lines. Limits: it measures syscall write return bytes
+in the selected Linux strace format, not physical disk I/O, reads, fsync, metadata operations, or
+page-cache effects; the trace must be filtered to the listed syscalls, uses strace path/pid formats,
+and phase classification depends on benchmark markers, so it is a diagnostic proxy rather than a
+general I/O benchmark.
+
+### Projection crash check (`projection-crash-check`)
+
+`projection-crash-check` (also `--scenario projection-crash-check`) takes no options. For each
+crash marker (`before-commit`, `after-commit`, `after-quota`, `after-cursor`, `after-ack`), it
+seeds an isolated generated workspace directly under the system temp path with metadata, quota,
+queue, and volume directories plus one accepted journal record. Probe and recovery runs execute
+as child processes of the current assembly. The probe child stops at the marker and is hard-killed
+with its process tree; the parent asserts the expected on-disk files, pending completion, quota
+counts, and cursor state. It then runs two fresh recovery child processes, each of which replays
+the journal and must converge to one expected file, no pending completion, quota counts 1/1, a
+cursor equal to the journal tail, and zero lag. Child invocations reject any root that is not a
+direct child of the system temp directory with the generated prefix; each generated root is
+removed in `finally` with cleanup failures reported as warnings. The parent exits `0` on PASS and
+`2` on failure.

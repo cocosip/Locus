@@ -1001,6 +1001,17 @@ namespace Locus.Storage
 
                         if (physicalFileMissing)
                         {
+                            var builtInTenantQuotaManager = _tenantQuotaManager as TenantQuotaManager;
+                            if (builtInTenantQuotaManager != null
+                                && builtInTenantQuotaManager.IsAcceptedProjectionInFlight(metadata.TenantId, metadata.FileKey))
+                            {
+                                _logger.LogDebug(
+                                    "Skipping orphaned metadata cleanup because Accepted projection is still in flight. Tenant={TenantId}, FileKey={FileKey}",
+                                    metadata.TenantId,
+                                    metadata.FileKey);
+                                continue;
+                            }
+
                             var acceptedProjectionPending = QueueProjectionMetadataState.IsAcceptedProjectionPending(metadata);
                             if (acceptedProjectionPending && _projectionMaintenanceService != null)
                             {
@@ -1051,7 +1062,7 @@ namespace Locus.Storage
                                     metadata.TenantId,
                                     metadata.FileKey,
                                     normalizedDirectoryPath,
-                                    acceptedProjectionPending).ConfigureAwait(false);
+                                    metadata).ConfigureAwait(false);
                                 quotaApplied = true;
                             }
 
@@ -1243,8 +1254,13 @@ namespace Locus.Storage
             string tenantId,
             string fileKey,
             string normalizedDirectoryPath,
-            bool acceptedProjectionPending)
+            FileMetadata metadata)
         {
+            var acceptedProjectionPending = QueueProjectionMetadataState.IsAcceptedProjectionPending(metadata);
+            var builtInTenantQuotaManager = _tenantQuotaManager as TenantQuotaManager;
+            var consumeReservation = acceptedProjectionPending
+                && builtInTenantQuotaManager != null
+                && QueueProjectionMetadataState.HasReservationOwner(metadata, builtInTenantQuotaManager.ReservationOwner);
             var tenantReservationConsumed = false;
             var directoryReservationConsumed = false;
             var tenantAcceptedApplied = false;
@@ -1259,14 +1275,26 @@ namespace Locus.Storage
                     // holds a quota reservation instead of a projected count. Apply the accepted
                     // projection first; otherwise the delete projection below observes a zero
                     // projected count, drops the decrement, and leaks the reservation forever.
-                    if (_tenantQuotaManager is ITenantQuotaProjectionManager tenantQuotaProjectionManager)
+                    if (builtInTenantQuotaManager != null)
+                    {
+                        tenantReservationConsumed = await builtInTenantQuotaManager
+                            .ApplyAcceptedProjectionAsync(tenantId, consumeReservation, default).ConfigureAwait(false);
+                        tenantAcceptedApplied = true;
+                    }
+                    else if (_tenantQuotaManager is ITenantQuotaProjectionManager tenantQuotaProjectionManager)
                     {
                         tenantReservationConsumed = await tenantQuotaProjectionManager
                             .ApplyAcceptedProjectionAsync(tenantId, default).ConfigureAwait(false);
                         tenantAcceptedApplied = true;
                     }
 
-                    if (_directoryQuotaManager is IDirectoryQuotaProjectionManager directoryQuotaProjectionManager)
+                    if (_directoryQuotaManager is DirectoryQuotaManager builtInDirectoryQuotaManager)
+                    {
+                        directoryReservationConsumed = await builtInDirectoryQuotaManager
+                            .ApplyAcceptedProjectionAsync(tenantId, normalizedDirectoryPath, consumeReservation, default).ConfigureAwait(false);
+                        directoryAcceptedApplied = true;
+                    }
+                    else if (_directoryQuotaManager is IDirectoryQuotaProjectionManager directoryQuotaProjectionManager)
                     {
                         directoryReservationConsumed = await directoryQuotaProjectionManager
                             .ApplyAcceptedProjectionAsync(tenantId, normalizedDirectoryPath, default).ConfigureAwait(false);

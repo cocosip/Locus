@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
@@ -16,6 +17,26 @@ namespace Locus.Storage.Data
 {
     public partial class MetadataRepository
     {
+        // Internal test-only instrumentation; ProjectionProbe stays null outside offline benchmarks.
+        internal Action<string>? ProjectionProbe { get; set; }
+        internal long ProjectionTempBytes { get; private set; }
+        internal long ProjectionStageTicks;
+        internal long ProjectionStageRows;
+
+        internal void ReportProjectionProbe(string marker)
+        {
+            var probe = ProjectionProbe;
+            if (probe == null)
+                return;
+            try
+            {
+                probe(marker);
+            }
+            catch
+            {
+            }
+        }
+
         private static readonly string TempFilesTableDdl =
             "CREATE TEMP TABLE files " + FilesTableDdl.Substring(FilesTableDdl.IndexOf('('));
 
@@ -110,6 +131,19 @@ namespace Locus.Storage.Data
                     {
                         pragmaCommand.CommandText = BuildStagingPragmaSql(_sqliteOptions);
                         pragmaCommand.ExecuteNonQuery();
+                    }
+
+                    if (PrivateEmptyRebuildEnabled)
+                    {
+                        var privateRebuild = TryBeginPrivateProjectionRebuild(
+                            tenantId,
+                            mainConnection,
+                            stagingConnection);
+                        if (privateRebuild != null)
+                        {
+                            ProjectionTempBytes = 0;
+                            return privateRebuild;
+                        }
                     }
 
                     using (var tempTableCommand = stagingConnection.CreateCommand())
@@ -222,6 +256,7 @@ namespace Locus.Storage.Data
             private bool _connectionDisposed;
             private int _disposed;
             private bool _insertAll;
+            private readonly bool _privateRebuild;
             private FileUpsertCommand? _snapshotInsert;
             private FileUpsertCommand? _replayUpsert;
 
@@ -231,7 +266,8 @@ namespace Locus.Storage.Data
                 SqliteConnection mainConnection,
                 SqliteConnection connection,
                 SqliteTransaction stagingTransaction,
-                long mainDataVersion)
+                long mainDataVersion,
+                bool privateRebuild = false)
             {
                 _repository = repository;
                 _tenantId = tenantId;
@@ -239,11 +275,32 @@ namespace Locus.Storage.Data
                 _connection = connection;
                 _stagingTransaction = stagingTransaction;
                 _mainDataVersion = mainDataVersion;
+                _privateRebuild = privateRebuild;
             }
 
             public string TenantId => _tenantId;
 
             internal void AddSnapshotFile(FileMetadata file)
+            {
+                if (_repository.ProjectionProbe == null)
+                {
+                    AddSnapshotFileCore(file);
+                    return;
+                }
+
+                var startTicks = Stopwatch.GetTimestamp();
+                try
+                {
+                    AddSnapshotFileCore(file);
+                }
+                finally
+                {
+                    Interlocked.Add(ref _repository.ProjectionStageTicks, Stopwatch.GetTimestamp() - startTicks);
+                    Interlocked.Add(ref _repository.ProjectionStageRows, 1);
+                }
+            }
+
+            private void AddSnapshotFileCore(FileMetadata file)
             {
                 var transaction = RequireStagingTransaction();
                 ValidateUpsertMetadata(file);
@@ -289,6 +346,16 @@ namespace Locus.Storage.Data
                 if (string.IsNullOrWhiteSpace(fileKey))
                     throw new ArgumentException("FileKey cannot be empty", nameof(fileKey));
 
+                if (_privateRebuild)
+                {
+                    using var privateCommand = _connection.CreateCommand();
+                    privateCommand.Transaction = transaction;
+                    privateCommand.CommandText = "DELETE FROM files WHERE tenant_id = @tenantId AND file_key = @fileKey;";
+                    privateCommand.Parameters.AddWithValue("@tenantId", _tenantId);
+                    privateCommand.Parameters.AddWithValue("@fileKey", fileKey);
+                    return Task.FromResult(privateCommand.ExecuteNonQuery() > 0);
+                }
+
                 if (_sparse)
                     EnsureSparseKey(fileKey, transaction);
 
@@ -306,6 +373,18 @@ namespace Locus.Storage.Data
                 var transaction = RequireStagingTransaction();
                 if (string.IsNullOrWhiteSpace(fileKey))
                     throw new ArgumentException("FileKey cannot be empty", nameof(fileKey));
+
+                if (_privateRebuild)
+                {
+                    var privateRow = _connection.QuerySingleOrDefault<FileMetadataRow>(
+                        @"SELECT * FROM files
+                          WHERE tenant_id = @tenantId
+                            AND file_key = @fileKey
+                          LIMIT 1;",
+                        new { tenantId = _tenantId, fileKey },
+                        transaction);
+                    return Task.FromResult(privateRow?.ToFileMetadata());
+                }
 
                 if (_sparse)
                     EnsureSparseKey(fileKey, transaction);
@@ -330,6 +409,9 @@ namespace Locus.Storage.Data
                     throw new InvalidOperationException("Projection rebuild has already been published.");
                 if (_flushed)
                     return Task.CompletedTask;
+
+                if (_privateRebuild)
+                    return FlushPrivateAsync(ct);
 
                 ct.ThrowIfCancellationRequested();
                 var transaction = _stagingTransaction
@@ -385,6 +467,22 @@ namespace Locus.Storage.Data
                     }
 
                     ct.ThrowIfCancellationRequested();
+                    if (_repository.ProjectionProbe != null)
+                    {
+                        try
+                        {
+                            using var tempPragma = _connection.CreateCommand();
+                            tempPragma.Transaction = transaction;
+                            tempPragma.CommandText = "PRAGMA temp.page_count;";
+                            var tempPages = Convert.ToInt64(tempPragma.ExecuteScalar(), CultureInfo.InvariantCulture);
+                            tempPragma.CommandText = "PRAGMA temp.page_size;";
+                            var tempPageSize = Convert.ToInt64(tempPragma.ExecuteScalar(), CultureInfo.InvariantCulture);
+                            _repository.ProjectionTempBytes = tempPages * tempPageSize;
+                        }
+                        catch
+                        {
+                        }
+                    }
                     transaction.Commit();
                     _flushed = true;
                 }
@@ -442,54 +540,63 @@ namespace Locus.Storage.Data
                                 $"Cannot publish a projection rebuild for tenant '{_tenantId}' while persistence operations are outstanding.");
                         }
 
-                        using (var transaction = _connection.BeginTransaction(deferred: false))
+                        if (_privateRebuild)
                         {
-                            var committed = false;
-                            try
+                            PublishPrivateLocked(ct);
+                        }
+                        else
+                        {
+                            using (var transaction = _connection.BeginTransaction(deferred: false))
                             {
-                                ct.ThrowIfCancellationRequested();
-                                var currentDataVersion = ReadMainDataVersion(_connection, transaction);
-                                if (currentDataVersion != _mainDataVersion)
+                                var committed = false;
+                                try
                                 {
-                                    throw new InvalidOperationException(
-                                        $"The metadata database for tenant '{_tenantId}' changed after the projection rebuild was started.");
-                                }
-
-                                ct.ThrowIfCancellationRequested();
-                                if (!_insertAll)
-                                {
-                                    using (var deleteCommand = _connection.CreateCommand())
+                                    ct.ThrowIfCancellationRequested();
+                                    var currentDataVersion = ReadMainDataVersion(_connection, transaction);
+                                    if (currentDataVersion != _mainDataVersion)
                                     {
-                                        deleteCommand.Transaction = transaction;
-                                        deleteCommand.CommandText = DeleteProjectionFilesSql;
-                                        deleteCommand.ExecuteNonQuery();
+                                        throw new InvalidOperationException(
+                                            $"The metadata database for tenant '{_tenantId}' changed after the projection rebuild was started.");
                                     }
 
                                     ct.ThrowIfCancellationRequested();
-                                }
+                                    if (!_insertAll)
+                                    {
+                                        using (var deleteCommand = _connection.CreateCommand())
+                                        {
+                                            deleteCommand.Transaction = transaction;
+                                            deleteCommand.CommandText = DeleteProjectionFilesSql;
+                                            deleteCommand.ExecuteNonQuery();
+                                        }
 
-                                using (var insertCommand = _connection.CreateCommand())
+                                        ct.ThrowIfCancellationRequested();
+                                    }
+
+                                    using (var insertCommand = _connection.CreateCommand())
+                                    {
+                                        insertCommand.Transaction = transaction;
+                                        insertCommand.CommandText = _insertAll
+                                            ? InsertAllProjectionFilesSql
+                                            : InsertProjectionFilesSql;
+                                        insertCommand.ExecuteNonQuery();
+                                    }
+
+                                    ct.ThrowIfCancellationRequested();
+                                    WriteCompletion(transaction);
+                                    _repository.ReportProjectionProbe("before-commit");
+                                    transaction.Commit();
+                                    committed = true;
+                                    _repository.ReportProjectionProbe("after-commit");
+                                }
+                                catch
                                 {
-                                    insertCommand.Transaction = transaction;
-                                    insertCommand.CommandText = _insertAll
-                                        ? InsertAllProjectionFilesSql
-                                        : InsertProjectionFilesSql;
-                                    insertCommand.ExecuteNonQuery();
-                                }
+                                    if (!committed)
+                                    {
+                                        try { transaction.Rollback(); } catch { }
+                                    }
 
-                                ct.ThrowIfCancellationRequested();
-                                WriteCompletion(transaction);
-                                transaction.Commit();
-                                committed = true;
-                            }
-                            catch
-                            {
-                                if (!committed)
-                                {
-                                    try { transaction.Rollback(); } catch { }
+                                    throw;
                                 }
-
-                                throw;
                             }
                         }
 
@@ -554,6 +661,9 @@ namespace Locus.Storage.Data
                 if (_published)
                     throw new InvalidOperationException("Projection rebuild has already been published.");
                 ct.ThrowIfCancellationRequested();
+
+                if (_privateRebuild)
+                    return new Dictionary<string, int>(StringComparer.Ordinal);
 
                 if (_insertAll)
                     return new Dictionary<string, int>(StringComparer.Ordinal);

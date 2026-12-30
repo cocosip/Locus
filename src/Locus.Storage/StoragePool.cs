@@ -362,6 +362,9 @@ namespace Locus.Storage
             bool directoryQuotaIncremented = false;
             bool acceptanceCompleted = false;
             CountingReadStream? countingStream = null;
+            var fileKey = string.Empty;
+            TenantQuotaManager? inFlightTenantQuotaManager = null;
+            bool acceptedProjectionInFlightRegistered = false;
 
             try
             {
@@ -374,7 +377,7 @@ namespace Locus.Storage
                 StoragePoolMetrics.RecordWriteStarted(expectedFileSize);
 
                 // 4. Generate unique file key
-                var fileKey = GenerateFileKey();
+                fileKey = GenerateFileKey();
 
                 // 5. Extract file extension from original file name
                 var fileExtension = string.Empty;
@@ -404,6 +407,16 @@ namespace Locus.Storage
 
                 // 8. Write file to volume. Seekable streams can be retried on another
                 // healthy volume because we can restore the original stream position.
+                // Keep accepted projection in flight for the full physical write and
+                // acceptance/rollback window so concurrent recovery cannot project a
+                // partial file or one that is about to be rolled back.
+                inFlightTenantQuotaManager = _tenantQuotaManager as TenantQuotaManager;
+                if (inFlightTenantQuotaManager != null)
+                {
+                    inFlightTenantQuotaManager.BeginAcceptedProjectionInFlight(tenant.TenantId, fileKey);
+                    acceptedProjectionInFlightRegistered = true;
+                }
+
                 var candidateVolumes = SelectVolumeCandidatesForWrite(expectedFileSize);
                 Exception? lastWriteException = null;
                 for (var attemptIndex = 0; attemptIndex < candidateVolumes.Length; attemptIndex++)
@@ -481,7 +494,7 @@ namespace Locus.Storage
 
                 if (_queueEventJournal != null)
                 {
-                    QueueProjectionMetadataState.MarkAcceptedProjectionPending(metadata, (_tenantQuotaManager as TenantQuotaManager)?.ReservationOwner);
+                    QueueProjectionMetadataState.MarkAcceptedProjectionPending(metadata, inFlightTenantQuotaManager?.ReservationOwner);
                     currentStage = "acceptance";
                     phaseStartedAt = Stopwatch.GetTimestamp();
                     await AppendAcceptedQueueEventAsync(metadata, ct).ConfigureAwait(false);
@@ -491,19 +504,23 @@ namespace Locus.Storage
                 }
                 else
                 {
+                    var tenantProjectionApplied = false;
+                    var directoryProjectionApplied = false;
                     var tenantReservationConsumed = false;
                     var directoryReservationConsumed = false;
                     try
                     {
                         currentStage = "acceptance";
                         phaseStartedAt = Stopwatch.GetTimestamp();
-                        tenantReservationConsumed = await ApplyAcceptedTenantProjectionAsync(metadata.TenantId, ct).ConfigureAwait(false);
+                        (tenantProjectionApplied, tenantReservationConsumed) =
+                            await ApplyAcceptedTenantProjectionAsync(metadata.TenantId, ct).ConfigureAwait(false);
                         var fallbackTenantProjectionTicks = Stopwatch.GetTimestamp() - phaseStartedAt;
                         acceptanceTicks += fallbackTenantProjectionTicks;
 
                         currentStage = "acceptance";
                         phaseStartedAt = Stopwatch.GetTimestamp();
-                        directoryReservationConsumed = await ApplyAcceptedDirectoryProjectionAsync(metadata.TenantId, metadata.DirectoryPath, ct).ConfigureAwait(false);
+                        (directoryProjectionApplied, directoryReservationConsumed) =
+                            await ApplyAcceptedDirectoryProjectionAsync(metadata.TenantId, metadata.DirectoryPath, ct).ConfigureAwait(false);
                         var fallbackDirectoryProjectionTicks = Stopwatch.GetTimestamp() - phaseStartedAt;
                         acceptanceTicks += fallbackDirectoryProjectionTicks;
                         QueueProjectionMetadataState.MarkAcceptedProjectionApplied(metadata);
@@ -514,7 +531,9 @@ namespace Locus.Storage
                         await RollbackAcceptedProjectionAsync(
                             metadata.TenantId,
                             metadata.DirectoryPath,
+                            tenantProjectionApplied,
                             tenantReservationConsumed,
+                            directoryProjectionApplied,
                             directoryReservationConsumed).ConfigureAwait(false);
                         throw;
                     }
@@ -522,7 +541,11 @@ namespace Locus.Storage
 
                 currentStage = "projection_enqueue";
                 phaseStartedAt = Stopwatch.GetTimestamp();
-                await _projectionWriteStore.QueueProjectedFileAsync(metadata, ct);
+                var projectionEnqueueToken = _queueEventJournal != null
+                    && _projectionWriteStore is MetadataRepositoryQueueProjectionWriteStore
+                        ? CancellationToken.None
+                        : ct;
+                await _projectionWriteStore.QueueProjectedFileAsync(metadata, projectionEnqueueToken);
                 projectionEnqueueTicks += Stopwatch.GetTimestamp() - phaseStartedAt;
 
                 StoragePoolMetrics.RecordWriteSucceeded(
@@ -657,6 +680,11 @@ namespace Locus.Storage
                 }
 
                 throw;
+            }
+            finally
+            {
+                if (acceptedProjectionInFlightRegistered)
+                    inFlightTenantQuotaManager?.EndAcceptedProjectionInFlight(tenant.TenantId, fileKey);
             }
         }
 
@@ -1414,52 +1442,64 @@ namespace Locus.Storage
             return true;
         }
 
-        private async Task<bool> ApplyAcceptedTenantProjectionAsync(string tenantId, CancellationToken ct)
+        private async Task<(bool Applied, bool ReservationConsumed)> ApplyAcceptedTenantProjectionAsync(string tenantId, CancellationToken ct)
         {
             if (_tenantQuotaManager is ITenantQuotaProjectionManager tenantQuotaProjectionManager)
-                return await tenantQuotaProjectionManager.ApplyAcceptedProjectionAsync(tenantId, ct).ConfigureAwait(false);
+            {
+                var consumed = await tenantQuotaProjectionManager.ApplyAcceptedProjectionAsync(tenantId, ct).ConfigureAwait(false);
+                return (true, consumed);
+            }
 
-            return false;
+            return (false, false);
         }
 
-        private async Task<bool> ApplyAcceptedDirectoryProjectionAsync(string tenantId, string directoryPath, CancellationToken ct)
+        private async Task<(bool Applied, bool ReservationConsumed)> ApplyAcceptedDirectoryProjectionAsync(string tenantId, string directoryPath, CancellationToken ct)
         {
             if (_directoryQuotaManager is IDirectoryQuotaProjectionManager directoryQuotaProjectionManager)
             {
-                return await directoryQuotaProjectionManager
+                var consumed = await directoryQuotaProjectionManager
                     .ApplyAcceptedProjectionAsync(tenantId, directoryPath, ct)
                     .ConfigureAwait(false);
+                return (true, consumed);
             }
 
-            return false;
+            return (false, false);
         }
 
         private async Task RollbackAcceptedProjectionAsync(
             string tenantId,
             string directoryPath,
+            bool tenantProjectionApplied,
             bool tenantRestoreReservation,
+            bool directoryProjectionApplied,
             bool directoryRestoreReservation)
         {
-            if (_directoryQuotaManager is IDirectoryQuotaProjectionManager directoryQuotaProjectionManager)
+            if (directoryProjectionApplied)
             {
-                await directoryQuotaProjectionManager
-                    .RollbackAcceptedProjectionAsync(tenantId, directoryPath, directoryRestoreReservation, default)
-                    .ConfigureAwait(false);
-            }
-            else
-            {
-                await _directoryQuotaManager.DecrementFileCountAsync(tenantId, directoryPath, default).ConfigureAwait(false);
+                if (_directoryQuotaManager is IDirectoryQuotaProjectionManager directoryQuotaProjectionManager)
+                {
+                    await directoryQuotaProjectionManager
+                        .RollbackAcceptedProjectionAsync(tenantId, directoryPath, directoryRestoreReservation, default)
+                        .ConfigureAwait(false);
+                }
+                else
+                {
+                    await _directoryQuotaManager.DecrementFileCountAsync(tenantId, directoryPath, default).ConfigureAwait(false);
+                }
             }
 
-            if (_tenantQuotaManager is ITenantQuotaProjectionManager tenantQuotaProjectionManager)
+            if (tenantProjectionApplied)
             {
-                await tenantQuotaProjectionManager
-                    .RollbackAcceptedProjectionAsync(tenantId, tenantRestoreReservation, default)
-                    .ConfigureAwait(false);
-            }
-            else
-            {
-                await _tenantQuotaManager.DecrementFileCountAsync(tenantId, default).ConfigureAwait(false);
+                if (_tenantQuotaManager is ITenantQuotaProjectionManager tenantQuotaProjectionManager)
+                {
+                    await tenantQuotaProjectionManager
+                        .RollbackAcceptedProjectionAsync(tenantId, tenantRestoreReservation, default)
+                        .ConfigureAwait(false);
+                }
+                else
+                {
+                    await _tenantQuotaManager.DecrementFileCountAsync(tenantId, default).ConfigureAwait(false);
+                }
             }
         }
 

@@ -1021,6 +1021,67 @@ namespace Locus.Storage.Tests
             projection.Verify(s => s.UpsertProjectedFileAsync(It.IsAny<FileMetadata>(), It.IsAny<CancellationToken>()), Times.Never);
         }
 
+        [Fact]
+        public async Task RecoverOrphanedFilesAsync_PreservesUnrelatedReservationsAndReplayDoesNotDoubleCount()
+        {
+            var tenantPath = Path.Combine(_volumePath, "tenant-001");
+            _fileSystem.Directory.CreateDirectory(tenantPath);
+            var orphanPath = Path.Combine(tenantPath, "reserved-orphan.dat");
+            _fileSystem.File.WriteAllText(orphanPath, "orphan content");
+
+            await _tenantQuotaManager.IncrementFileCountAsync("tenant-001", default);
+            await _directoryQuotaManager.IncrementFileCountAsync("tenant-001", "/", default);
+            await _tenantQuotaManager.IncrementFileCountAsync("tenant-002", default);
+            await _directoryQuotaManager.IncrementFileCountAsync("tenant-002", "/", default);
+
+            await _cleanupService.RecoverOrphanedFilesAsync(_tenant.Object, default);
+
+            Assert.Equal(2, await _tenantQuotaManager.GetFileCountAsync("tenant-001", default));
+            Assert.Equal(2, await _directoryQuotaManager.GetFileCountAsync("tenant-001", "/", default));
+            Assert.Equal(1, await _tenantQuotaManager.GetFileCountAsync("tenant-002", default));
+            Assert.Equal(1, await _directoryQuotaManager.GetFileCountAsync("tenant-002", "/", default));
+
+            await _tenantQuotaManager.DecrementFileCountAsync("tenant-001", default);
+            await _directoryQuotaManager.DecrementFileCountAsync("tenant-001", "/", default);
+
+            Assert.Equal(1, await _tenantQuotaManager.GetFileCountAsync("tenant-001", default));
+            Assert.Equal(1, await _directoryQuotaManager.GetFileCountAsync("tenant-001", "/", default));
+            Assert.Equal(1, (await _quotaRepository.GetOrCreateAsync("tenant-001", "/", default)).CurrentCount);
+
+            await _cleanupService.RecoverOrphanedFilesAsync(_tenant.Object, default);
+
+            Assert.Equal(1, await _tenantQuotaManager.GetFileCountAsync("tenant-001", default));
+            Assert.Equal(1, await _directoryQuotaManager.GetFileCountAsync("tenant-001", "/", default));
+            Assert.Equal(1, (await _quotaRepository.GetOrCreateAsync("tenant-001", "/", default)).CurrentCount);
+            Assert.Equal(1, (await _cleanupService.GetCleanupStatisticsAsync(default)).OrphanedFilesRecovered);
+        }
+
+        [Fact]
+        public async Task RecoverOrphanedFilesAsync_DefersExactInFlightAcceptedProjection()
+        {
+            var tenantPath = Path.Combine(_volumePath, "tenant-001");
+            _fileSystem.Directory.CreateDirectory(tenantPath);
+            var orphanPath = Path.Combine(tenantPath, "in-flight.dat");
+            _fileSystem.File.WriteAllText(orphanPath, "in-flight content");
+
+            _tenantQuotaManager.BeginAcceptedProjectionInFlight("tenant-001", "in-flight");
+            try
+            {
+                await _cleanupService.RecoverOrphanedFilesAsync(_tenant.Object, default);
+
+                Assert.Null(await _metadataRepository.GetAsync("tenant-001", "in-flight", default));
+                Assert.Equal(0, await _tenantQuotaManager.GetFileCountAsync("tenant-001", default));
+                Assert.Equal(0, await _directoryQuotaManager.GetFileCountAsync("tenant-001", "/", default));
+                Assert.Equal(0, (await _quotaRepository.GetOrCreateAsync("tenant-001", "/", default)).CurrentCount);
+                Assert.Equal(0, (await _cleanupService.GetCleanupStatisticsAsync(default)).OrphanedFilesRecovered);
+                Assert.True(_tenantQuotaManager.IsAcceptedProjectionInFlight("tenant-001", "in-flight"));
+            }
+            finally
+            {
+                _tenantQuotaManager.EndAcceptedProjectionInFlight("tenant-001", "in-flight");
+            }
+        }
+
         [Theory]
         [InlineData(false)]
         [InlineData(true)]

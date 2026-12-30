@@ -97,10 +97,39 @@ namespace Locus.Storage
 
             var completion = pending.Value;
             var payload = ParseProjectionCompletionPayload(tenantId, completion.Payload);
+            var cursor = payload.ProjectionCursor!;
+            var durable = store.Repository.ReadProjectionGeneration(tenantId);
+            if (durable.HasValue)
+            {
+                if (durable.Value.Generation != cursor.Generation
+                    || durable.Value.CursorOffset != cursor.Offset
+                    || !string.Equals(durable.Value.CompletionId, completion.Id, StringComparison.Ordinal))
+                {
+                    throw new InvalidDataException(
+                        $"Pending projection completion for tenant '{tenantId}' does not match durable projection generation metadata.");
+                }
+            }
+            else if (cursor.Generation != 0)
+            {
+                throw new InvalidDataException(
+                    $"Pending projection completion for tenant '{tenantId}' references projection generation {cursor.Generation} without durable generation metadata.");
+            }
+
+            var baseOffset = await _journal.GetBaseOffsetAsync(tenantId, ct).ConfigureAwait(false);
+            var tailOffset = await _journal.GetTailOffsetAsync(tenantId, ct).ConfigureAwait(false);
+            if (baseOffset < 0
+                || tailOffset < baseOffset
+                || cursor.Offset < baseOffset
+                || cursor.Offset > tailOffset)
+            {
+                throw new InvalidDataException(
+                    $"Pending projection completion for tenant '{tenantId}' has cursor offset {cursor.Offset} outside the journal range [{baseOffset}, {tailOffset}].");
+            }
+
             await CompleteStagedProjectionAsync(
                 tenantId,
                 completion.Id,
-                payload.ProjectionCursor!,
+                cursor,
                 payload.Owner,
                 payload.ReservationCounts,
                 baselineCounts: null,
@@ -122,7 +151,11 @@ namespace Locus.Storage
                 Owner = owner,
                 ReservationCounts = reservationCounts,
             };
-            stage.SetCompletion(completionId, JsonSerializer.Serialize(payload, JsonOptions));
+            stage.SetCompletion(
+                completionId,
+                JsonSerializer.Serialize(payload, JsonOptions),
+                cursor.Generation,
+                cursor.Offset);
             _pendingCompletionChecked.TryRemove(tenantId, out _);
             return completionId;
         }
@@ -141,8 +174,11 @@ namespace Locus.Storage
 
             _cursorCache.TryRemove(tenantId, out _);
             await ReconcileQuotaCountsAfterRebuildAsync(tenantId, ct, baselineCounts).ConfigureAwait(false);
+            store.Repository.ReportProjectionProbe("after-quota");
             await PersistCursorStateAsync(tenantId, cursor, CancellationToken.None).ConfigureAwait(false);
+            store.Repository.ReportProjectionProbe("after-cursor");
             store.Repository.AcknowledgeProjectionCompletion(tenantId, completionId);
+            store.Repository.ReportProjectionProbe("after-ack");
             await ConsumeCompletionReservationsAsync(tenantId, owner, reservationCounts).ConfigureAwait(false);
             _pendingCompletionChecked[tenantId] = 0;
         }
@@ -180,7 +216,8 @@ namespace Locus.Storage
             if (payload == null
                 || !string.Equals(payload.TenantId, tenantId, StringComparison.Ordinal)
                 || payload.ProjectionCursor == null
-                || payload.ProjectionCursor.Offset < 0)
+                || payload.ProjectionCursor.Offset < 0
+                || payload.ProjectionCursor.Generation < 0)
             {
                 throw new InvalidDataException($"Pending projection completion for tenant '{tenantId}' is invalid.");
             }

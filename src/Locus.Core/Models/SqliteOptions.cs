@@ -12,6 +12,9 @@ namespace Locus.Core.Models
         /// Gets or sets the SQLite journal mode.
         /// WAL (Write-Ahead Logging) is strongly recommended: supports concurrent reads
         /// during writes, provides crash recovery, and avoids database-level locking.
+        /// A configured OFF is mapped to DELETE for built-in quota and projection rebuild
+        /// staging connections so transactions can roll back; ordinary metadata connections
+        /// are not remapped.
         /// Options: WAL (default), DELETE, TRUNCATE, PERSIST, MEMORY, OFF
         /// Default: "WAL"
         /// </summary>
@@ -19,9 +22,11 @@ namespace Locus.Core.Models
 
         /// <summary>
         /// Gets or sets the SQLite synchronous mode.
-        /// NORMAL: WAL checkpoint may be deferred one OS buffer flush cycle. Safe against
-        ///   process crashes; a power failure could lose up to one second of commits.
-        /// FULL:   Every write is fsynced immediately. Safest, but ~30% slower.
+        /// In WAL mode, NORMAL syncs the WAL at checkpoints rather than on every commit:
+        ///   committed transactions survive process crashes, but a power failure or OS
+        ///   crash may lose recent commits while preserving database consistency.
+        /// FULL syncs the WAL on every commit, providing stronger durability after power
+        /// loss at the cost of extra I/O.
         /// Recommended: NORMAL for most deployments; FULL for maximum durability.
         /// Default: "NORMAL"
         /// </summary>
@@ -29,8 +34,9 @@ namespace Locus.Core.Models
 
         /// <summary>
         /// Gets or sets the page cache size.
-        /// Negative values = kilobytes; positive values = number of pages (4 KB each).
-        /// Default: -4000 (4 MB cache per connection).
+        /// Positive values specify a number of pages using the database-dependent page
+        /// size; negative values specify kibibytes.
+        /// Default: -4000 (approximately 4 MiB cache per connection).
         /// </summary>
         public int CacheSizeKb { get; set; } = -4000;
 

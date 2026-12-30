@@ -107,5 +107,60 @@ namespace Locus.Storage.Tests
                 descriptor => descriptor.ServiceType == typeof(ISourceFileRelocator)
                     && descriptor.Lifetime == ServiceLifetime.Singleton);
         }
+
+        [Fact]
+        public void AddLocus_FromConfiguration_KeepsExplicitFilePatternsAndDefaultsOmittedToEmpty()
+        {
+            var configuration = new ConfigurationBuilder()
+                .AddInMemoryCollection(new Dictionary<string, string?>
+                {
+                    ["Locus:Volumes:0:VolumeId"] = "vol-001",
+                    ["Locus:Volumes:0:MountPath"] = Path.Combine(Path.GetTempPath(), $"locus-watcher-patterns-{Guid.NewGuid():N}", "volume"),
+                    ["Locus:Volumes:0:VolumeType"] = "LocalFileSystem",
+                    ["Locus:Volumes:0:InitialDelayMs"] = "0",
+                    ["Locus:Volumes:0:HealthCheckDelayMs"] = "0",
+                    ["Locus:FileWatchers:0:WatcherId"] = "watcher-explicit",
+                    ["Locus:FileWatchers:0:WatchPath"] = "./watch/explicit",
+                    ["Locus:FileWatchers:0:FilePatterns:0"] = "*.jpg",
+                    ["Locus:FileWatchers:0:FilePatterns:1"] = "*.png",
+                    ["Locus:FileWatchers:1:WatcherId"] = "watcher-default",
+                    ["Locus:FileWatchers:1:WatchPath"] = "./watch/default",
+                    ["Locus:FileWatchers:2:WatcherId"] = "watcher-wildcard",
+                    ["Locus:FileWatchers:2:WatchPath"] = "./watch/wildcard",
+                    ["Locus:FileWatchers:2:FilePatterns:0"] = "*"
+                })
+                .Build();
+
+            var services = new ServiceCollection();
+            services.AddLogging();
+            services.AddLocus(configuration);
+
+            using var provider = services.BuildServiceProvider();
+            var options = provider.GetRequiredService<LocusOptions>();
+
+            Assert.Equal(new[] { "*.jpg", "*.png" }, options.FileWatchers[0].FilePatterns);
+            Assert.Empty(options.FileWatchers[1].FilePatterns);
+            Assert.Equal(new[] { "*" }, options.FileWatchers[2].FilePatterns);
+        }
+
+        [Fact]
+        public void FileWatcherRootConfiguration_DefaultsToEmptyAndBindsExplicitPatternsWithoutWildcard()
+        {
+            var rootConfiguration = new FileWatcherRootConfiguration();
+            Assert.Empty(rootConfiguration.FilePatterns);
+
+            var configuration = new ConfigurationBuilder()
+                .AddInMemoryCollection(new Dictionary<string, string?>
+                {
+                    ["Watcher:RootPath"] = "./watch",
+                    ["Watcher:FilePatterns:0"] = "*.jpg",
+                    ["Watcher:FilePatterns:1"] = "*.png"
+                })
+                .Build();
+
+            configuration.GetSection("Watcher").Bind(rootConfiguration);
+
+            Assert.Equal(new[] { "*.jpg", "*.png" }, rootConfiguration.FilePatterns);
+        }
     }
 }

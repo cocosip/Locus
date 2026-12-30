@@ -138,6 +138,58 @@ namespace Locus.Storage.Tests
         }
 
         [Fact]
+        public async Task ApplyAcceptedProjectionAsync_WithConsumeReservationFalse_PreservesLiveReservation()
+        {
+            const string tenantId = "tenant-projection-no-consume";
+
+            await _manager.IncrementFileCountAsync(tenantId, CancellationToken.None);
+
+            var consumedReservation = await _manager.ApplyAcceptedProjectionAsync(
+                tenantId,
+                consumeReservation: false,
+                CancellationToken.None);
+
+            Assert.False(consumedReservation);
+            Assert.Equal(2, await _manager.GetFileCountAsync(tenantId, CancellationToken.None));
+            Assert.Equal(1, (await _repository.GetAsync(tenantId, tenantId, CancellationToken.None))!.CurrentCount);
+        }
+
+        [Fact]
+        public async Task ApplyAcceptedProjectionAsync_WhenPersistenceFails_RestoresReservationAndProjectedState()
+        {
+            const string tenantId = "tenant-projection-persist-failure";
+            var quotaStore = new Mock<IQuotaProjectionStore>();
+            quotaStore
+                .Setup(store => store.GetQuotaAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
+                .ReturnsAsync((DirectoryQuota?)null);
+            quotaStore
+                .Setup(store => store.GetOrCreateQuotaAsync(tenantId, tenantId, It.IsAny<CancellationToken>()))
+                .ReturnsAsync(() => new DirectoryQuota
+                {
+                    DirectoryPath = tenantId,
+                    CurrentCount = 0,
+                    MaxCount = 0,
+                    Enabled = true,
+                    CreatedAt = DateTime.UtcNow.AddMinutes(-1),
+                    LastUpdated = DateTime.UtcNow.AddMinutes(-1)
+                });
+            quotaStore
+                .Setup(store => store.SetProjectedCountAsync(tenantId, tenantId, It.IsAny<int>(), It.IsAny<CancellationToken>()))
+                .ThrowsAsync(new InvalidOperationException("persist failed"));
+            var manager = new TenantQuotaManager(
+                quotaStore.Object,
+                new Mock<ILogger<TenantQuotaManager>>().Object);
+
+            await manager.IncrementFileCountAsync(tenantId, CancellationToken.None);
+
+            var error = await Assert.ThrowsAsync<InvalidOperationException>(
+                () => manager.ApplyAcceptedProjectionAsync(tenantId, CancellationToken.None));
+
+            Assert.Equal("persist failed", error.Message);
+            Assert.Equal(1, await manager.GetFileCountAsync(tenantId, CancellationToken.None));
+        }
+
+        [Fact]
         public async Task ApplyDeleteSucceededProjectionAsync_DecrementsProjectedCountWithoutTouchingReservations()
         {
             const string tenantId = "tenant-projection-delete";

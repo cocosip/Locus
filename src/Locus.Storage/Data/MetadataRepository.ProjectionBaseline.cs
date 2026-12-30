@@ -155,6 +155,29 @@ DROP TABLE IF EXISTS temp.projection_watch;";
                         return;
                     }
 
+                    if (!DurableProjectionTrackingEnabled)
+                        TryDisableInstalledDurableTracking(tenantId, activeConnection);
+
+                    if (DurableProjectionTrackingEnabled)
+                    {
+                        if (!TryInstallDurableProjectionBaseline(
+                            tenantId,
+                            activeConnection,
+                            dataVersion,
+                            totalChanges,
+                            digest,
+                            cursorOffset,
+                            fileCount,
+                            counts))
+                        {
+                            return;
+                        }
+
+                        installed = true;
+                        _projectionBaselines.TryRemove(tenantId, out _);
+                        TryDropProjectionTracking(activeConnection, tenantId);
+                        return;
+                    }
                     ExecuteProjectionTrackingSql(activeConnection, ProjectionTrackingInstallSql.Value);
                     _projectionBaselines[tenantId] = new ProjectionBaseline
                     {
@@ -225,5 +248,24 @@ DROP TABLE IF EXISTS temp.projection_watch;";
             command.CommandText = sql;
             command.ExecuteNonQuery();
         }
+
+        internal bool HasTempProjectionTracking(string tenantId)
+        {
+            lock (GetDatabaseLock(tenantId))
+            {
+                if (!_databases.TryGetValue(tenantId, out var lazyConnection)
+                    || !lazyConnection.IsValueCreated)
+                    return false;
+
+                using var command = lazyConnection.Value.CreateCommand();
+                command.CommandText =
+                    "SELECT COUNT(*) FROM temp.sqlite_master WHERE type IN ('table', 'trigger') " +
+                    "AND (name LIKE 'projection_undo%' OR name = 'projection_watch');";
+                return Convert.ToInt64(command.ExecuteScalar(), CultureInfo.InvariantCulture) > 0L;
+            }
+        }
+
+        internal bool HasInMemoryProjectionBaseline(string tenantId)
+            => _projectionBaselines.ContainsKey(tenantId);
     }
 }

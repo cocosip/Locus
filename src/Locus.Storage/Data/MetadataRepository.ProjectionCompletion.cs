@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.IO;
 using System.Threading;
 using Locus.Core.Validation;
 using Microsoft.Data.Sqlite;
@@ -254,15 +255,21 @@ namespace Locus.Storage.Data
             private string? _completionId;
             private string? _completionPayload;
 
-            internal void SetCompletion(string id, string payload)
+            internal void SetCompletion(string id, string payload, long generation, long cursorOffset)
             {
                 if (string.IsNullOrWhiteSpace(id))
                     throw new ArgumentException("Projection completion id cannot be empty.", nameof(id));
                 if (payload == null)
                     throw new ArgumentNullException(nameof(payload));
+                if (generation <= 0)
+                    throw new InvalidDataException($"Projection generation for tenant '{_tenantId}' must be positive.");
+                if (cursorOffset < 0)
+                    throw new InvalidDataException($"Projection cursor offset for tenant '{_tenantId}' cannot be negative.");
 
                 _completionId = id;
                 _completionPayload = payload;
+                _completionGeneration = generation;
+                _completionCursorOffset = cursorOffset;
             }
 
             private void WriteCompletion(SqliteTransaction transaction)
@@ -271,6 +278,18 @@ namespace Locus.Storage.Data
                 var payload = _completionPayload;
                 if (id == null || payload == null)
                     return;
+                if (string.IsNullOrWhiteSpace(id) || _completionGeneration <= 0 || _completionCursorOffset < 0)
+                    throw new InvalidDataException($"Projection completion for tenant '{_tenantId}' is invalid.");
+
+                var existing = ReadProjectionGeneration(_connection, transaction, _tenantId);
+                var previousGeneration = existing?.Generation ?? 0L;
+                if (previousGeneration != _completionGeneration - 1)
+                {
+                    throw new InvalidDataException(
+                        $"Projection generation for tenant '{_tenantId}' changed before publish (expected previous generation {_completionGeneration - 1}, found {previousGeneration}); an explicit projection rebuild is required.");
+                }
+
+                WriteProjectionGeneration(transaction, id);
 
                 using (var createCommand = _connection.CreateCommand())
                 {

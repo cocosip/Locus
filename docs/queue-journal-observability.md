@@ -1,3 +1,5 @@
+# Queue journal observability
+
 This document describes the observability signals emitted by `QueueEventJournal` in the current
 implementation — metrics, state fields, and log events — so monitoring integrations and troubleshooting
 share a single reference.
@@ -25,16 +27,18 @@ The module exposes a single meter through `System.Diagnostics.Metrics`:
 The available instruments are listed below.
 
 Note: every instrument currently records without tags. The counters below describe what is counted and
-when; they are not labeled by journal `format` or by detection `stage`.
+when; they are not labeled by journal `format` or by detection `stage`. Counter values are process-lifetime
+monotonic totals, so alerts should watch for increases over a window rather than the absolute value.
 
 ### Sequence Gap
 
 - `locus.queue_journal.sequence_gap.detected`
-  - Meaning: number of times the projection pipeline observed a non-contiguous sequence
-  - Emitted when: `QueueEventProjectionService` sees a record whose `SequenceNumber` is greater than `LastSequenceNumber + 1` while replaying the journal
+  - Meaning: number of times the projection pipeline observed a non-contiguous positive sequence
+  - Emitted when: `ApplySequenceTracking` sees a record with positive `SequenceNumber` greater than `LastSequenceNumber + 1` while `LastSequenceNumber > 0`, during normal replay, rebuild replay, or quarantine replay
+  - Caveat: retries can increment this counter again for the same gap because sequence tracking is reapplied to the batch
 - `locus.queue_journal.sequence_gap.recovery_attempted`
   - Meaning: number of orphan recovery attempts triggered after a gap
-  - Emitted when: just before calling `RecoverOrphanedFilesAsync`
+  - Emitted when: just before calling `RecoverOrphanedFilesAsync` when a storage cleanup service is configured
 - `locus.queue_journal.sequence_gap.recovery_failed`
   - Meaning: number of failed automatic orphan recoveries after a gap
   - Emitted when: `RecoverOrphanedFilesAsync` throws
@@ -43,58 +47,67 @@ when; they are not labeled by journal `format` or by detection `stage`.
 
 - `locus.queue_journal.corrupt_tail.detected`
   - Meaning: number of corrupt journal tails detected
-  - Emitted when: a read or a state scan encounters a corrupt tail
+  - Emitted when: a read encounters a corrupt tail or a state normalization scan reports one
+  - Caveat: a read increments this before a misaligned-offset retry, so a read that recovers after offset normalization can still count one detection. Repair scans that only truncate during append do not increment it.
 - `locus.queue_journal.corrupt_tail.auto_repaired`
   - Meaning: number of corrupt tails that were automatically truncated and repaired
-  - Emitted when: the journal truncates and repairs a corrupt tail
+  - Emitted when: the journal truncates bytes to a valid tail boundary and records a repair
+  - Caveat: a journal whose first record cannot be decoded is left untouched and does not increment this counter
 
 ### Append
 
 - `locus.queue_journal.append.failed`
-  - Meaning: number of records whose append batch failed (including writes the caller does not await in `Async` mode)
-  - Emitted when: the writer fails to write or flush and the requests in that batch are marked failed
+  - Meaning: number of records whose append batch failed, including writes the caller does not await in `Async` mode and requests failed when the writer stops
+  - Emitted when: a batch write, flush, or collection fails, or the writer stops with queued or dequeued requests, and the affected request records are marked failed
 
 ### Projection
 
 - `locus.queue_projection.record.failed`
-  - Meaning: number of single journal records whose projection failed and was left for a later retry cycle
-  - Emitted when: `QueueEventProjectionService` catches a projection error but has not reached `MaxProjectionAttemptsPerRecord`
+  - Meaning: number of failed projection attempts retried on a later cycle, counted once per failing batch attempt keyed by the batch start offset rather than per record in the batch
+  - Emitted when: `QueueEventProjectionService` rolls back a failed batch and its attempt count is still below `MaxProjectionAttemptsPerRecord`
+  - Caveat: deferred projection for an in-flight `Accepted` write and a deferred abort of a quarantine replay do not increment it. Attempt counts are in memory and reset on process restart.
 - `locus.queue_projection.record.quarantined`
   - Meaning: number of records quarantined to the dead-letter file after exhausting the retry budget
-  - Emitted when: a record still fails after record-by-record replay and is quarantined
+  - Emitted when: a record still fails during single-record quarantine replay, after the service attempts to append its dead-letter entry
 
 ### Throughput
 
 - `locus.queue_journal.append.batch.count`
-  - Meaning: number of append batches written to a tenant journal
+  - Meaning: number of append batches written successfully to a tenant journal
 - `locus.queue_journal.append.bytes`
-  - Meaning: bytes written per append batch
+  - Meaning: bytes written per successful append batch
 - `locus.queue_journal.append.duration`
-  - Meaning: append batch latency in milliseconds
+  - Meaning: latency of a successful append batch in milliseconds, from batch start through write and required ack flush
 - `locus.queue_journal.flush.count`
-  - Meaning: number of append-stream flushes, i.e. fsync operations
+  - Meaning: number of append-stream flush calls, normally fsync operations through the durable flush helper
 - `locus.queue_journal.flush.duration`
   - Meaning: flush latency in milliseconds
 
 ## Projection Dead Letter
 
-Once a batch fails `MaxProjectionAttemptsPerRecord` times in a row, the projector replays that batch one
-record at a time:
+Once a batch fails `MaxProjectionAttemptsPerRecord` times in a row (default 5, tracked in memory per tenant
+and batch start offset), the projector replays that batch one record at a time:
 
-- Records that succeed are projected and advance the cursor;
-- Records that still fail are written to `<QueueDirectory>/<tenant>/projection.deadletter.jsonl` (one JSON
-  object per line, containing `writtenAtUtc`, `tenantId`, `recordOffset`, `nextOffset`, `eventType`,
-  `fileKey`, `error`, `exceptionType`),
-  and the cursor advances past them so a single poison record cannot block the whole tenant's projection.
+- Records that succeed are projected
+- Records that still fail are appended to `<QueueDirectory>/<tenant>/projection.deadletter.jsonl` as one
+  camelCase JSON object per line containing `writtenAtUtc`, `tenantId`, `recordOffset`, `nextOffset`,
+  `eventType`, `fileKey`, `error`, and `exceptionType`
+- The cursor advances past all replayed records at the end of the replay so a single poison record cannot
+  block the tenant projection. If appending a dead-letter entry fails, a warning is logged and the record
+  is still skipped in that replay.
 
-Quarantined records are never replayed automatically; after fixing the data you can compensate manually
-from the dead-letter file, or delete the file and rebuild the projection as needed.
+Quarantined records are never replayed automatically. After fixing the data, compensate manually from
+the dead-letter entries. Deleting `projection.deadletter.jsonl` only clears the log. It does not restore
+skipped events, and a rebuild that starts from a later snapshot cursor will not replay them. Only a
+rebuild that replays the journal from an earlier offset can project those records again.
 
 When projection fails the whole batch is retried from the batch start, so records that already succeeded
-in that batch are executed again. Tenant and directory quota counts are applied outside the projection
-batch, so when the projector rolls a batch back it records the quota deltas already committed for that
-batch and compensates them one by one (Accepted rolls back the increment; DeleteSucceeded/DeadLettered
-roll back the decrement) before retrying or quarantining, so retries never double-count.
+in that batch are executed again. When the projection store exposes a rollable batch, tenant and directory
+quota counts are applied outside that metadata batch and the service records the quota deltas already
+committed, then compensates them one by one before retrying or quarantining so retries do not
+double-count. `Accepted` rolls back the increment, and `DeleteSucceeded` or `DeadLettered` rolls back the
+decrement. A projection store without rollable batch staging hands earlier records to the write-behind
+path immediately, so that path does not roll those quota deltas back.
 
 Known limitation: the quota database and the metadata database are two separate SQLite files and cannot
 commit atomically. If the process crashes between "quota written" and "metadata batch not yet flushed",
@@ -122,26 +135,44 @@ corrupt-tail diagnostics.
 ### Journal health
 
 - `JournalFormat`
-  - The format the tenant's journal is actually using
+  - The format the tenant's journal is actually using, or null when `queue.state.json` is unavailable
   - Note: this reflects the format that was detected and actually used, not just the configured default
 - `JournalCorruptTailDetected`
   - Whether a corrupt tail has ever been detected
 - `LastJournalCorruptTailDetectedAtUtc`
   - When the most recent corrupt tail was detected
 - `LastJournalCorruptTailOffset`
-  - The logical offset where the most recent corrupt tail starts
+  - The journal offset where the most recent corrupt tail starts or was truncated
 - `JournalAutoRepairCount`
   - The number of automatic repairs for this tenant's journal
 
+The corrupt-tail and format fields are read from the tenant's persisted `queue.state.json`, so a detection
+that has not reached that file yet may not appear in the query result.
+
 ## queue.state.json
 
-Each tenant's `queue.state.json` now stores journal health information in addition to the basic offset and
-sequence state.
+Each tenant's `queue.state.json` (under `<QueueDirectory>/<tenantId>/`) stores journal offsets, sequence
+tracking, format, and journal health. Fields use camelCase.
+
+```json
+{
+  "baseOffset": 0,
+  "tailOffset": 12345,
+  "lastSequenceNumber": 17,
+  "format": "BinaryV1",
+  "corruptTailDetected": false,
+  "lastCorruptTailDetectedAtUtc": null,
+  "lastCorruptTailOffset": null,
+  "autoRepairCount": 0
+}
+```
 
 Key points:
 
-- `Format` is persisted as a string, for example `BinaryV1`
-- `CorruptTailDetected`, `LastCorruptTailDetectedAtUtc`, `LastCorruptTailOffset`, and `AutoRepairCount` are updated when a corrupt tail is detected or automatically repaired
+- `format` is persisted as a string, for example `BinaryV1` or `JsonLines`
+- `corruptTailDetected`, `lastCorruptTailDetectedAtUtc`, `lastCorruptTailOffset`, and `autoRepairCount` are updated when a corrupt tail is detected or automatically repaired
+- The file is written through a temporary file and atomic replace. Append-driven saves are debounced by `StateFlushDebounce` with a default of one second, while repair and compaction save immediately.
+- A detection observed only during an in-memory state scan may not appear in `queue.state.json` until the next state save.
 
 This means:
 
@@ -169,16 +200,16 @@ event type.
 
 If you are wiring this into Prometheus / OpenTelemetry / another metrics platform, start with these rules:
 
-- `sequence_gap.detected > 0`
+- Any increase in `locus.queue_journal.sequence_gap.detected`
   - Suggested severity: warning
-  - Means journal entry contiguity was broken; confirm whether records were lost or the journal was modified externally
-- `sequence_gap.recovery_failed > 0`
+  - Means journal entry contiguity was broken. Confirm whether records were lost or the journal was modified externally, and note that retries can increment the detected counter again for the same gap.
+- Any increase in `locus.queue_journal.sequence_gap.recovery_failed`
   - Suggested severity: critical
   - Means a gap was detected but automatic compensation failed, which usually needs manual intervention
-- `corrupt_tail.detected > 0`
+- Any increase in `locus.queue_journal.corrupt_tail.detected`
   - Suggested severity: warning
-  - Means the journal developed a corrupt tail; even if the system handled it, watch disk and process-exit stability
-- `corrupt_tail.auto_repaired` trending upward
+  - Means the journal developed a corrupt tail. Even if the system handled it, watch disk and process-exit stability.
+- `locus.queue_journal.corrupt_tail.auto_repaired` trending upward
   - Suggested severity: warning
   - Means the system keeps depending on automatic repair, which usually points at recurring process exits or filesystem/storage problems
 
